@@ -29,7 +29,7 @@ class MediaResource
      */
     public function conversionStatus(string $sessionId): array
     {
-        return $this->http->request('GET', "/api/sessions/{$this->http->encodeSegment($sessionId)}/media/convert");
+        return $this->http->requestArray('GET', "/api/sessions/{$this->http->encodeSegment($sessionId)}/media/convert");
     }
 
     /**
@@ -44,19 +44,19 @@ class MediaResource
      */
     public function convertVoice(string $sessionId, array $media): array
     {
-        return $this->http->request('POST', "/api/sessions/{$this->http->encodeSegment($sessionId)}/media/convert/voice", [], $media);
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($sessionId)}/media/convert/voice", [], $media);
     }
 
     /**
      * Convert video into an MP4 every WhatsApp client accepts: baseline H.264 with
-     * AAC audio, long edge bounded at 1280, index moved to the front for immediate
-     * playback. Requires an OPERATOR-level key.
+     * AAC audio, fitted inside 1280x720 (720x1280 portrait), index moved to the front
+     * for immediate playback. Requires an OPERATOR-level key.
      *
      * @param array<string,mixed> $media Exactly one of url or base64.
      * @return array<string,mixed>
      */
     public function convertVideo(string $sessionId, array $media): array
     {
-        return $this->http->request('POST', "/api/sessions/{$this->http->encodeSegment($sessionId)}/media/convert/video", [], $media);
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($sessionId)}/media/convert/video", [], $media);
     }
 }

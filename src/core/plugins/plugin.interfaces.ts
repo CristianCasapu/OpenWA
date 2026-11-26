@@ -90,8 +90,9 @@ export interface PluginManifest {
 
   // Outbound-HTTP host allowlist for `ctx.net.fetch` (requires the `net:fetch` permission). Each
   // entry is `host:port` (exact) or a bare `host` (any port); `'*'` allows any public host. Absent /
-  // empty = deny all. `allowConfigHosts` additionally admits the host of each named config key (e.g. an
-  // operator-set base URL), resolved at fetch time. The SSRF guard still blocks internal IPs regardless.
+  // empty = deny all. `allowConfigHosts` additionally admits the https origin (host and port) of each
+  // named config key (e.g. an operator-set base URL), resolved at fetch time. The SSRF guard still
+  // blocks internal IPs regardless.
   net?: { allow?: string[]; allowConfigHosts?: string[] };
 
   // Localized dashboard text (name/description/config field titles) per locale code. English is the
@@ -102,8 +103,13 @@ export interface PluginManifest {
   // is enforced — see SUPPORTED_SDK_MAJOR / validateIngressManifest. Absent = treated as '1'.
   sdkVersion?: string;
 
+  // Oldest OpenWA release the plugin runs on (MAJOR.MINOR.PATCH). validatePluginManifest refuses the
+  // plugin at install and at boot load when the running host is older. Absent or null = no floor.
+  minOpenWAVersion?: string | null;
+
   // Inbound webhook routes this plugin claims (requires the `webhook:ingress` permission). Validated
-  // by validateIngressManifest, which the loader calls on every external plugin load (loadPlugin).
+  // by validateIngressManifest, which install and update call (parsePluginPackage) and the loader calls on
+  // every external plugin load (loadPlugin).
   // (Built-in registration declares no ingress and bypasses that validation.)
   ingress?: PluginIngressRoute[];
 }
@@ -135,7 +141,7 @@ export interface PluginConfigField {
   default?: unknown;
   enum?: unknown[]; // when present (any scalar type), the field renders as a <select>
   required?: boolean;
-  secret?: boolean; // sensitive value (e.g. API key): masked on read, preserved on an unchanged write
+  secret?: boolean; // sensitive (e.g. API key): masked on read, kept on an unchanged write, removed by null
   // Validation hints, surfaced as HTML input attributes (advisory — not hard-enforced server-side):
   min?: number; // number: value bound; string/textarea: minLength; array: min rows
   max?: number; // number: value bound; string/textarea: maxLength; array: max rows
@@ -219,6 +225,13 @@ export interface IngressSignatureSpec {
   dedupHeader?: string;
 }
 
+const INGRESS_SIGNATURE_SCHEMES: readonly IngressSignatureSpec['scheme'][] = [
+  'hmac-sha256',
+  'shared-secret',
+  'standard-webhooks',
+  'none',
+];
+
 /** Provider webhook-verification challenge (e.g. a GET handshake on route registration). */
 export interface IngressChallengeSpec {
   method: 'GET';
@@ -232,7 +245,7 @@ export interface IngressChallengeSpec {
 export type IngressPreflightCheck = {
   // Reject (503) when the route's concrete-scoped WhatsApp session is not alive (no live engine, or
   // EngineStatus.FAILED). Recoverable statuses (INITIALIZING/QR_READY/AUTHENTICATING/DISCONNECTED) and
-  // READY pass through to a normal 202+enqueue so the worker can fail fast and the dedup row holds the
+  // READY pass through to a normal ack + enqueue so the worker can fail fast and the dedup row holds the
   // delivery. Skipped for wildcard (sessionScope null/'*') scopes — there is no single session to probe.
   type: 'session-alive';
 };
@@ -276,9 +289,14 @@ export interface PluginIngressRoute {
    * mints a fresh delivery id on each retry attempt, so its retries would otherwise never dedup.
    * Byte-identical bodies collapse within `INGRESS_DEDUP_RETENTION_DAYS`; a provider whose retries
    * legitimately differ in the body (a fresh timestamp or nonce inside the signed payload) keeps
-   * the default, since `body` would then dedup nothing.
+   * the default, since `body` would then dedup nothing. When the body is empty the hash also covers
+   * the method and the query string, so query-borne deliveries stay apart; a delivery with neither
+   * a body nor a query has one id per route, and its repeats collapse. No scheme signs the query, so
+   * on hmac-sha256 and standard-webhooks a query-borne delivery reaches the handler unverified.
    */
   dedupOn?: 'header' | 'body';
+  /** Treat different bytes under one delivery id as new. Enable only for byte-identical provider retries. */
+  dedupBodyMismatchAsNew?: boolean;
   /** Optional synchronous-response contract (host-side preflight + ack). Additive; absent = today's
    *  default 202 fast-ack, byte-identical. Validated by validateIngressManifest. */
   response?: IngressResponseContract;
@@ -296,8 +314,9 @@ export interface ConversationSendEnvelope {
   /**
    * Ask the engine for a link preview on a plain text send. Baileys generates one only when this is
    * `true`, so a plugin relaying a URL gets a bare link without it; whatsapp-web.js previews by
-   * default and takes `false` to suppress. Ignored on media, location and quoted sends, which route
-   * through engine paths that take no preview option.
+   * default and takes `false` to suppress. Left out, or given as anything but a boolean, the send
+   * takes the session's `linkPreview` config default when one is set. Ignored on media, location
+   * and quoted sends, which route through engine paths that take no preview option.
    */
   linkPreview?: boolean;
   /** WGS84 coordinates; required for type 'location', ignored otherwise. `text` doubles as the
@@ -332,14 +351,23 @@ const INGRESS_ROUTE_SEGMENT = /^[^/\\?#%\x00-\x1f\x7f\p{Cs}]+$/u;
  * match, that a declared `toleranceSec` is a finite number > 0 (a replay window of zero or less, or
  * NaN, would make the tolerance check a no-op), that `dedupOn` is 'header' or 'body', that a
  * declared ack is a final status (200-599) with a string body and header names and values Node can
- * write, and that no route declares `signature.scheme: 'none'` unless the operator has explicitly
- * opted in via `ALLOW_UNSIGNED_INGRESS=true`. A `none`-scheme route is a fully-unauthenticated `@Public()`
+ * write, that `ingress` is a list and an hmac-sha256 `contentTemplate` a string (the load-time warnings
+ * iterate the list and call string methods on the template), and that no route declares
+ * `signature.scheme: 'none'` unless the operator has explicitly opted in via
+ * `ALLOW_UNSIGNED_INGRESS=true`. A `none`-scheme route is a fully-unauthenticated `@Public()`
  * endpoint — once an instance is provisioned, anyone who can reach the host can POST a forged
  * payload that triggers outbound WhatsApp sends. Rejecting it at load (rather than only warning)
  * keeps that surface from lighting up silently. A manifest with no `ingress` entries is a no-op.
- * Called from PluginLoaderService.loadPlugin, so a malformed declaration is rejected at load time.
+ * Called from parsePluginPackage, so an install or an update refuses a malformed declaration before anything is
+ * written, and from PluginLoaderService.loadPlugin, so a package already on disk is refused at load time.
  */
 export function validateIngressManifest(manifest: PluginManifest, allowUnsignedIngress = false): void {
+  // Before the shortcut below: an object, a boolean, a number or an empty string has no length to count, so it would
+  // pass as "no ingress declared" and then fail in the load-time warnings or when the plugin is enabled.
+  const declared: unknown = manifest.ingress;
+  if (declared !== undefined && declared !== null && !Array.isArray(declared)) {
+    throw new Error(`Plugin ${manifest.id}: ingress must be a list of routes`);
+  }
   if (!manifest.ingress?.length) return; // no ingress declared → nothing to validate
   const declaredMajor = Number.parseInt((manifest.sdkVersion ?? '1').split('.')[0], 10);
   if (!Number.isFinite(declaredMajor) || declaredMajor !== SUPPORTED_SDK_MAJOR) {
@@ -366,6 +394,60 @@ export function validateIngressManifest(manifest: PluginManifest, allowUnsignedI
           `(no '/', '\\', '?', '#', '%', control character or lone surrogate, and not '.' or '..')`,
       );
     }
+    // The verifier treats any scheme it does not know as hmac-sha256, so a typo would load and then
+    // reject every delivery as a signature mismatch, with nothing pointing back at the manifest.
+    const signature: Partial<IngressSignatureSpec> | undefined =
+      r.signature && typeof r.signature === 'object' ? r.signature : undefined;
+    if (!signature?.scheme || !INGRESS_SIGNATURE_SCHEMES.includes(signature.scheme)) {
+      throw new Error(
+        `Plugin ${manifest.id}: route '${r.route}' signature.scheme must be one of ` +
+          `${INGRESS_SIGNATURE_SCHEMES.join(', ')} (got '${String(signature?.scheme)}')`,
+      );
+    }
+    // Only hmac-sha256 reads `encoding`; the other schemes ignore it, so a stray value there still loads.
+    if (
+      signature.scheme === 'hmac-sha256' &&
+      signature.encoding !== undefined &&
+      signature.encoding !== 'hex' &&
+      signature.encoding !== 'base64'
+    ) {
+      throw new Error(
+        `Plugin ${manifest.id}: route '${r.route}' signature.encoding must be 'hex' or 'base64' ` +
+          `(got '${String(signature.encoding)}')`,
+      );
+    }
+    // warnUnsignedTimestampRoutes calls `.includes` on an hmac-sha256 template and the verifier calls `.replace`, which
+    // only a string has: an array passes the first and fails every delivery at the second.
+    const template: unknown = signature.contentTemplate;
+    if (
+      signature.scheme === 'hmac-sha256' &&
+      template !== undefined &&
+      template !== null &&
+      typeof template !== 'string'
+    ) {
+      throw new Error(`Plugin ${manifest.id}: route '${r.route}' signature.contentTemplate must be a string`);
+    }
+    // The delivery path lower-cases these names to read the request headers, so one that is not a string throws on every
+    // delivery: after it was stored, for conversationId.header, which leaves a row no sweep can replay. Absent and null
+    // stay absent. A scheme that never reads the signature headers (standard-webhooks fixes its own, none verifies
+    // nothing) is not held to them.
+    const readsSignatureHeaders = signature.scheme === 'hmac-sha256' || signature.scheme === 'shared-secret';
+    const headerFields: Array<[field: string, value: unknown]> = [
+      ...(readsSignatureHeaders
+        ? ([
+            ['signature.header', signature.header],
+            ['signature.timestampHeader', signature.timestampHeader],
+          ] as Array<[string, unknown]>)
+        : []),
+      ['signature.dedupHeader', signature.dedupHeader],
+      ['dedupHeader', (r as { dedupHeader?: unknown }).dedupHeader],
+      ['conversationId.header', (r.conversationId as { header?: unknown } | null | undefined)?.header],
+    ];
+    for (const [field, value] of headerFields) {
+      if (value !== undefined && value !== null && typeof value !== 'string') {
+        throw new Error(`Plugin ${manifest.id}: route '${r.route}' ${field} must be a string`);
+      }
+    }
     if (r.signature.scheme === 'none' && !allowUnsignedIngress) {
       throw new Error(
         `Plugin ${manifest.id}: ingress route '${r.route}' declares signature.scheme 'none', which is an ` +
@@ -390,6 +472,9 @@ export function validateIngressManifest(manifest: PluginManifest, allowUnsignedI
       throw new Error(
         `Plugin ${manifest.id}: route '${r.route}' dedupOn must be 'header' or 'body' (got '${String(r.dedupOn)}')`,
       );
+    }
+    if (r.dedupBodyMismatchAsNew !== undefined && typeof r.dedupBodyMismatchAsNew !== 'boolean') {
+      throw new Error(`Plugin ${manifest.id}: route '${r.route}' dedupBodyMismatchAsNew must be a boolean`);
     }
     if (r.response) {
       const ackStatus = r.response.ack?.status;
@@ -460,14 +545,32 @@ export function warnUnauthenticatedIngressRoutes(
  * timestamp and a new delivery id forever. Binding the timestamp (`contentTemplate` containing
  * `{timestamp}`, e.g. `{timestamp}.{rawBody}`) makes the signed bytes expire with the window. The
  * inverse declaration — a `{timestamp}` token with no `timestampHeader` — signs the empty string,
- * which is equally inert. Warn-only (SDK v1 is additive within a major; a load-time rejection would
- * break already-installed manifests). Called from PluginLoaderService.loadPlugin.
+ * which is equally inert.
+ *
+ * It also warns about routes whose default header-keyed dedup is the only thing between a copy of a
+ * delivery and a second enqueue: an hmac-sha256 route that binds no timestamp, and a shared-secret
+ * route (which binds neither body nor time). The dedup header is not covered by the credential, so a
+ * copy sent with a different header value is accepted as new. `dedupOn: 'body'` silences it.
+ *
+ * Warn-only: a route that binds no timestamp works, it is only easier to replay, and SDK v1 is additive within a major,
+ * so rejecting it at load would break installed manifests. A manifest of the wrong shape is another matter, and is
+ * refused by {@link validateIngressManifest}. Called from PluginLoaderService.loadPlugin.
  */
 export function warnUnsignedTimestampRoutes(
   manifest: PluginManifest,
   logger: { warn: (message: string, context?: Record<string, unknown>) => void },
 ): void {
   for (const r of manifest.ingress ?? []) {
+    if (r.signature.scheme === 'shared-secret' && r.dedupOn !== 'body') {
+      logger.warn(
+        `Ingress route '${r.route}' of plugin '${manifest.id}' uses scheme 'shared-secret', which binds ` +
+          `neither the body nor a timestamp, and dedups on a header the secret does not cover: a copy of a ` +
+          `delivery sent with a different header value is accepted as new. Prefer an hmac-sha256 scheme ` +
+          `with a signed timestamp, or set dedupOn: 'body' if the provider's retries are byte-identical.`,
+        { pluginId: manifest.id, route: r.route, action: 'ingress_replayable_route' },
+      );
+      continue;
+    }
     if (r.signature.scheme !== 'hmac-sha256') continue; // only hmac templates can bind a timestamp
     const signsTimestamp = (r.signature.contentTemplate ?? '{rawBody}').includes('{timestamp}');
     if (r.signature.timestampHeader && !signsTimestamp) {
@@ -484,6 +587,14 @@ export function warnUnsignedTimestampRoutes(
           `timestampHeader — the token binds the empty string and no freshness check runs. Declare the ` +
           `provider's timestamp header (and optionally toleranceSec) to activate the replay window.`,
         { pluginId: manifest.id, route: r.route, action: 'ingress_unsigned_timestamp' },
+      );
+    } else if (!r.signature.timestampHeader && r.dedupOn !== 'body') {
+      logger.warn(
+        `Ingress route '${r.route}' of plugin '${manifest.id}' signs no timestamp and dedups on a header ` +
+          `the signature does not cover: a copy of a delivery sent with a different header value is ` +
+          `accepted as new. Declare and sign the provider's timestamp (timestampHeader plus {timestamp} ` +
+          `in the contentTemplate), or set dedupOn: 'body' if the provider's retries are byte-identical.`,
+        { pluginId: manifest.id, route: r.route, action: 'ingress_replayable_route' },
       );
     }
   }
@@ -531,7 +642,7 @@ export interface PluginEngineReadCapability {
 
 /** Outbound HTTP for a plugin — always through the host SSRF guard, scoped to `manifest.net.allow`. */
 export interface PluginNetCapability {
-  fetch(url: string, init?: PluginNetRequestInit): Promise<PluginNetResponse>;
+  fetch(url: string, init?: PluginNetRequestInit, signal?: AbortSignal): Promise<PluginNetResponse>;
 }
 
 /** Normalized outbound send for a plugin — translated host-side to MessageService.sendText/reply. */
@@ -678,8 +789,9 @@ export interface PluginInstance {
   // Ignored for a global (sessionScoped:false) plugin. Persisted on the registry entry.
   activeSessions?: string[];
   // Per-session config overrides, keyed by sessionId. The config a hook sees for session S is the
-  // override shallow-merged over `config` (the '*' base) — see resolvePluginConfig. Absent = no
-  // overrides (every session gets the base). Persisted on the registry entry.
+  // override deep-merged over `config`, the '*' base (nested objects merge key by key; arrays and
+  // scalars replace) — see resolvePluginConfig. Absent = no overrides (every session gets the base).
+  // Persisted on the registry entry.
   sessionConfig?: Record<string, Record<string, unknown>>;
   // First-party built-ins (engines, bundled extensions) run in-process; plugins loaded from the
   // plugins directory are untrusted and run sandboxed in a worker. `false` => sandboxed.

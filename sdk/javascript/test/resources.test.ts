@@ -59,6 +59,14 @@ describe('GroupsResource — exact paths and bodies', () => {
     expect(t.lastCall!.url).toContain('/invite-code/revoke');
   });
 
+  it('setMemberLabel PUTs the label to the group', async () => {
+    const t = new MockTransport().on('PUT', /\/member-label$/, { body: { success: true } });
+    await client(t).groups.setMemberLabel('s', 'g@g.us', 'Site A');
+    expect(t.lastCall!.method).toBe('PUT');
+    expect(t.lastCall!.url).toContain('/api/sessions/s/groups/g@g.us/member-label');
+    expect(t.lastCall!.body).toEqual({ label: 'Site A' });
+  });
+
   it('membership requests — list, approve, reject', async () => {
     const t = new MockTransport()
       .on('GET', /\/membership-requests$/, { body: [{ participantId: 'a@c.us', method: 'invite_link' }] })
@@ -193,6 +201,14 @@ describe('ContactsResource — exact paths', () => {
     await c.contacts.phone('s', 'x@lid');
   });
 
+  it('lid: GET /contacts/{number}/lid, and a null lid comes through', async () => {
+    const t = new MockTransport().on('GET', /\/lid$/, { body: { number: '628123', lid: null } });
+    const res = await client(t).contacts.lid('s', '628123');
+    expect(t.lastCall!.method).toBe('GET');
+    expect(t.lastCall!.url).toContain('/api/sessions/s/contacts/628123/lid');
+    expect(res.lid).toBeNull();
+  });
+
   it('block (POST) / unblock (DELETE)', async () => {
     const t = new MockTransport()
       .on('POST', /\/block$/, { body: { success: true } })
@@ -280,6 +296,25 @@ describe('WebhooksResource — exact paths', () => {
     };
     await client(t).webhooks.create('s', { url: 'u', events: ['message.received'], filters });
     expect(t.lastCall!.body).toEqual({ url: 'u', events: ['message.received'], filters });
+  });
+
+  it('redriveDeliveryFailures POSTs the filter (or an empty body) to the redrive route', async () => {
+    const result = { redriven: 1, delivered: 1, enqueued: 0, failed: 0, skipped: 0, remaining: 0 };
+    const t = new MockTransport().on('POST', /\/api\/webhooks\/delivery-failures\/redrive$/, { body: result });
+    const c = client(t);
+    await expect(c.webhooks.redriveDeliveryFailures({ sessionId: 's', limit: 10 })).resolves.toEqual(result);
+    expect(t.lastCall!.body).toEqual({ sessionId: 's', limit: 10 });
+    await c.webhooks.redriveDeliveryFailures();
+    expect(t.lastCall!.body).toEqual({});
+  });
+
+  // The gateway reads `ids: []` as "replay nothing" and an omitted `ids` as "replay up to 100 rows", so
+  // an SDK that drops the empty array would turn a deliberate empty selection into a real replay.
+  it('redriveDeliveryFailures keeps an explicit empty ids list', async () => {
+    const result = { redriven: 0, delivered: 0, enqueued: 0, failed: 0, skipped: 0, remaining: 3 };
+    const t = new MockTransport().on('POST', /\/api\/webhooks\/delivery-failures\/redrive$/, { body: result });
+    await client(t).webhooks.redriveDeliveryFailures({ ids: [] });
+    expect(t.lastCall!.body).toEqual({ ids: [] });
   });
 });
 
@@ -373,6 +408,32 @@ describe('ChatsResource — exact paths', () => {
   });
 });
 
+describe('ChatsResource last-message metadata', () => {
+  it('keeps media types and omitted metadata from the server response', async () => {
+    const t = new MockTransport().on('GET', /\/chats$/, {
+      body: [{ id: 'photo@c.us', lastMessageType: 'image' }, { id: 'empty@c.us' }],
+    });
+    const chats = await client(t).chats.list('s');
+    expect(chats[0].lastMessageType).toBe('image');
+    expect(chats[1].lastMessageType).toBeUndefined();
+  });
+});
+
+describe('ChatsResource phone of a privacy-id chat', () => {
+  it('keeps the phone the server lists and leaves a chat without one with none', async () => {
+    const t = new MockTransport().on('GET', /\/chats$/, {
+      body: [
+        { id: '262813461250072@lid', name: '', phone: '15550006666' },
+        { id: '15550001111@c.us', name: 'Alice' },
+      ],
+    });
+    const chats = await client(t).chats.list('s');
+    expect(chats[0].phone).toBe('15550006666');
+    expect(chats[0].name).toBe('');
+    expect(chats[1].phone).toBeUndefined();
+  });
+});
+
 describe('ChatsResource.clearMessages', () => {
   it('DELETEs the chat messages sub-resource', async () => {
     const t = new MockTransport().on('DELETE', /\/chats\/.+\/messages$/, { body: { success: true } });
@@ -461,13 +522,13 @@ describe('HealthResource + auth — exact paths', () => {
       .on('GET', /\/health$/, { body: { status: 'ok', version: '0.7.2' } })
       .on('GET', /\/health\/live$/, { body: { status: 'ok' } })
       .on('GET', /\/health\/ready$/, { body: { status: 'ok', details: {} } })
-      .on('POST', /\/auth\/validate$/, { body: { valid: true, role: 'admin' } });
+      .on('POST', /\/auth\/validate$/, { body: { valid: true, role: 'admin', scoped: true } });
     const c = client(t);
     await c.health.check();
     expect(t.lastCall!.url).toBe('http://x/api/health');
     await c.health.live();
     await c.health.ready();
-    await c.auth();
+    expect((await c.auth()).scoped).toBe(true);
     expect(t.lastCall!.method).toBe('POST');
     expect(t.lastCall!.url).toBe('http://x/api/auth/validate');
   });
@@ -508,5 +569,75 @@ describe('SearchResource — exact path and query forwarding', () => {
     const c = client(t);
     await c.search.search({ q: 'term', chatId: '628@c.us', direction: 'incoming' });
     expect(t.lastCall!.url).toBe('http://x/api/search?q=term&chatId=628%40c.us&direction=incoming');
+  });
+
+  it('forwards the match mode', async () => {
+    const t = new MockTransport().on('GET', /\/search$/, {
+      body: { hits: [], total: 0, tookMs: 1, provider: 'builtin-fts' },
+    });
+    await client(t).search.search({ q: 'voic', match: 'contains' });
+    expect(t.lastCall!.url).toBe('http://x/api/search?q=voic&match=contains');
+  });
+});
+
+// Eleven routes no other test calls. Each row is written from the contract (openapi.json: verb, path,
+// query and request-body keys), not read off the client, so a changed verb or a renamed body key fails here.
+describe('routes with no other test: verb, path, query and body', () => {
+  type Row = [name: string, call: (c: OpenWAClient) => Promise<unknown>, method: string, url: string, body?: unknown];
+  const rows: Row[] = [
+    ['sessions.getConfig', c => c.sessions.getConfig('s1'), 'GET', 'http://x/api/sessions/s1/config'],
+    [
+      'sessions.updateConfig',
+      c =>
+        c.sessions.updateConfig('s1', { autoRejectCalls: true, maxReconnectAttempts: null, reconnectBaseDelay: 2000 }),
+      'PATCH',
+      'http://x/api/sessions/s1/config',
+      { autoRejectCalls: true, maxReconnectAttempts: null, reconnectBaseDelay: 2000 },
+    ],
+    ['sessions.getProxy', c => c.sessions.getProxy('s1'), 'GET', 'http://x/api/sessions/s1/proxy'],
+    [
+      'sessions.updateProxy',
+      c => c.sessions.updateProxy('s1', { proxyUrl: null }),
+      'PATCH',
+      'http://x/api/sessions/s1/proxy',
+      { proxyUrl: null },
+    ],
+    [
+      'webhooks.listAll',
+      c => c.webhooks.listAll({ limit: 5, offset: 10 }),
+      'GET',
+      'http://x/api/webhooks?limit=5&offset=10',
+    ],
+    [
+      'webhooks.deliveryFailures',
+      c => c.webhooks.deliveryFailures({ sessionId: 's1', limit: 5, offset: 10 }),
+      'GET',
+      'http://x/api/webhooks/delivery-failures?sessionId=s1&limit=5&offset=10',
+    ],
+    [
+      'chats.subscribePresence',
+      c => c.chats.subscribePresence('s1', { chatId: 'a@c.us' }),
+      'POST',
+      'http://x/api/sessions/s1/presence/subscribe',
+      { chatId: 'a@c.us' },
+    ],
+    ['chats.getPresence', c => c.chats.getPresence('s1', 'a@c.us'), 'GET', 'http://x/api/sessions/s1/presence/a@c.us'],
+    ['status.fromContact', c => c.status.fromContact('s1', 'a@c.us'), 'GET', 'http://x/api/sessions/s1/status/a@c.us'],
+    ['labels.chats', c => c.labels.chats('s1', 'l1'), 'GET', 'http://x/api/sessions/s1/labels/l1/chats'],
+    [
+      'groups.joinInfo',
+      c => c.groups.joinInfo('s1', 'INVITE'),
+      'GET',
+      'http://x/api/sessions/s1/groups/join-info?code=INVITE',
+    ],
+  ];
+
+  it.each(rows)('%s', async (_name, call, method, url, body) => {
+    const t = new MockTransport().passthrough({ status: 200, body: {} });
+    await call(client(t));
+    expect(t.calls).toHaveLength(1);
+    expect(t.lastCall!.method).toBe(method);
+    expect(t.lastCall!.url).toBe(url);
+    expect(t.lastCall!.body).toEqual(body);
   });
 });

@@ -28,8 +28,9 @@ function installFetchStub(): void {
         resolve(
           new Response(
             JSON.stringify({
-              hits: texts.map((text, i) => ({
-                messageId: `${q}-${offset}-${i}`,
+              // A hit's id follows its text, so a page that repeats a text repeats the message.
+              hits: texts.map(text => ({
+                messageId: `${q}-${text}`,
                 sessionId: 'sess-1',
                 chatId: 'chat-1@c.us',
                 timestamp: 1_767_225_600,
@@ -46,14 +47,18 @@ function installFetchStub(): void {
 }
 
 let rtl: typeof import('@testing-library/react');
+// The label of the button that loads the next page when 20 of 40 hits are shown. It names the action;
+// a bare "40 results" says nothing about what a click does.
+let more40: string;
 let GlobalSearch: (typeof import('./GlobalSearch.tsx'))['GlobalSearch'];
 
 before(async () => {
   const { installJsdomGlobals } = await import('../test-helpers/jsdom.ts');
   await installJsdomGlobals();
   installFetchStub();
-  const { i18nReady } = await import('../i18n/index.ts');
+  const { i18nReady, default: i18n } = await import('../i18n/index.ts');
   await i18nReady;
+  more40 = i18n.t('search.loadMore', { shown: 20, total: 40 });
   rtl = await import('@testing-library/react');
   ({ GlobalSearch } = await import('./GlobalSearch.tsx'));
 });
@@ -73,7 +78,7 @@ async function typeAndWaitForRequest(input: HTMLElement, value: string): Promise
 
 test('a slower earlier query does not overwrite the results of the latest one', async () => {
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = rtl.screen.getByRole('textbox');
+  const input = rtl.screen.getByRole('combobox');
 
   await typeAndWaitForRequest(input, 'inv');
   await typeAndWaitForRequest(input, 'invoice 2026');
@@ -90,21 +95,20 @@ test('a slower earlier query does not overwrite the results of the latest one', 
 
 test('a response for a query the user cleared does not fill the list', async () => {
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = rtl.screen.getByRole('textbox');
+  const input = rtl.screen.getByRole('combobox');
 
   await typeAndWaitForRequest(input, 'refund');
   rtl.fireEvent.change(input, { target: { value: '' } });
   await rtl.act(async () => pending.get('refund')!(['refund issued']));
   // Typing again shows the panel before the next debounce fires: it must not hold the cleared results.
   rtl.fireEvent.change(input, { target: { value: 'r' } });
-  rtl.fireEvent.focus(input);
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(rtl.screen.queryByText('refund issued') === null, true, 'the cleared query filled the list');
 });
 
 test('Escape during a pending keystroke keeps the dismissed results closed', async () => {
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = rtl.screen.getByRole('textbox');
+  const input = rtl.screen.getByRole('combobox');
 
   await typeAndWaitForRequest(input, 'refund');
   await rtl.act(async () => pending.get('refund')!(['refund issued']));
@@ -121,7 +125,7 @@ test('Escape during a pending keystroke keeps the dismissed results closed', asy
 test('Escape that cancels a search before any results opened is consumed', async () => {
   const { screen, fireEvent } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
 
   fireEvent.change(input, { target: { value: 'refund' } });
   // Inside the debounce window: nothing has opened yet, but the key cancels the pending search, so a
@@ -136,7 +140,7 @@ test('Escape that cancels a search before any results opened is consumed', async
 
 test("refocusing after Escape cancelled a search does not show the previous query's results", async () => {
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = rtl.screen.getByRole('textbox');
+  const input = rtl.screen.getByRole('combobox');
 
   await typeAndWaitForRequest(input, 'refund');
   await rtl.act(async () => pending.get('refund')!(['refund issued']));
@@ -151,16 +155,35 @@ test("refocusing after Escape cancelled a search does not show the previous quer
   await rtl.screen.findByText('refunds batch');
 });
 
+test('the text typed back after Escape cancelled a search is answered, not left on a loading line', async () => {
+  const { screen, fireEvent, act } = rtl;
+  rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
+  const input = screen.getByRole('combobox');
+
+  await typeAndWaitForRequest(input, 'refund');
+  // A keystroke drops the answer that is still on its way, and Escape cancels the search the keystroke started.
+  fireEvent.change(input, { target: { value: 'refunds' } });
+  fireEvent.keyDown(input, { key: 'Escape' });
+  fireEvent.change(input, { target: { value: 'refund' } });
+  fireEvent.keyDown(input, { key: 'Escape' });
+  await act(async () => pending.get('refund')!(['refund issued']));
+  fireEvent.click(input);
+  // The first answer was dropped, so the text is searched again; this one is the answer that lists.
+  await act(async () => pending.get('refund')!(['refund issued']));
+  await screen.findByText('refund issued');
+  assert.ok(screen.queryByText('Searching…') === null, 'a cancelled search is still said to be running');
+});
+
 const page = (from: number): string[] => Array.from({ length: 20 }, (_, i) => `refund ${from + i}`);
 
 test('a mouse click on "more" keeps the results open and appends the next page', async () => {
   const { screen, fireEvent, act, waitFor } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(page(0), 40));
-  const more = await screen.findByRole('button', { name: '40 results' });
+  const more = await screen.findByRole('button', { name: more40 });
 
   // A real mousedown moves focus off the input; cancelling it is what keeps the input focused.
   assert.equal(fireEvent.mouseDown(more), false, 'mousedown on "more" was not cancelled');
@@ -172,52 +195,76 @@ test('a mouse click on "more" keeps the results open and appends the next page',
   assert.equal(screen.getAllByRole('option').length, 40);
 });
 
-test('a failed "more" keeps the results already shown and offers the button again', async () => {
+test('"more" does not repeat a hit that a newly indexed message pushed onto the next page', async () => {
   const { screen, fireEvent, act, waitFor } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(page(0), 40));
-  fireEvent.click(await screen.findByRole('button', { name: '40 results' }));
+  fireEvent.click(await screen.findByRole('button', { name: more40 }));
+  await waitFor(() => assert.deepEqual(offsets, ['0', '20']));
+  // A match indexed in between shifted every hit down by one, so offset 20 starts with the old 20th.
+  await act(async () => pending.get('refund')!(page(19), 41));
+  await waitFor(() => assert.ok(screen.queryByText('refund 38')));
+  assert.equal(screen.getAllByText('refund 19').length, 1, 'the shifted hit is listed twice');
+  assert.equal(screen.getAllByRole('option').length, 39);
+  // The next page starts after the 40 rows the server has sent, not after the 39 listed, and the last
+  // row it returns ends the list: the dropped repeat must not keep "more" up for a match never fetched.
+  fireEvent.click(screen.getByRole('button', { name: /39/ }));
+  await waitFor(() => assert.deepEqual(offsets, ['0', '20', '40']));
+  await act(async () => pending.get('refund')!(['refund 39'], 41));
+  await waitFor(() => assert.ok(screen.queryByText('refund 39')));
+  assert.equal(screen.getAllByRole('option').length, 40);
+  assert.equal(screen.queryByRole('button', { name: /41/ }) === null, true, '"more" stayed up after the last page');
+});
+
+test('a failed "more" keeps the results already shown and offers the button again', async () => {
+  const { screen, fireEvent, act, waitFor } = rtl;
+  rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
+  const input = screen.getByRole('combobox');
+  input.focus();
+  await typeAndWaitForRequest(input, 'refund');
+  await act(async () => pending.get('refund')!(page(0), 40));
+  fireEvent.click(await screen.findByRole('button', { name: more40 }));
   await waitFor(() => assert.deepEqual(offsets, ['0', '20']));
   await act(async () => failing.get('refund')!(500));
 
   await screen.findByText('Search failed. Try again.');
   assert.equal(screen.getAllByRole('option').length, 20, 'the first page was dropped');
   // The retry runs the same page again, and its success clears the error.
-  fireEvent.click(screen.getByRole('button', { name: '40 results' }));
+  fireEvent.click(screen.getByRole('button', { name: more40 }));
   await waitFor(() => assert.deepEqual(offsets, ['0', '20', '20']));
   await act(async () => pending.get('refund')!(page(20), 40));
   await waitFor(() => assert.equal(screen.getAllByRole('option').length, 40));
-  assert.equal(screen.queryByText('Search failed. Try again.'), null);
+  assert.equal(screen.queryByText('Search failed. Try again.') === null, true);
 });
 
 test('a failed search shows only the error', async () => {
   const { screen, act } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(page(0), 40));
-  await screen.findByRole('button', { name: '40 results' });
+  await screen.findByRole('button', { name: more40 });
 
   await typeAndWaitForRequest(input, 'refunds');
   await act(async () => failing.get('refunds')!(500));
   await screen.findByText('Search failed. Try again.');
   assert.equal(screen.queryAllByRole('option').length, 0, "the previous query's hits stayed on screen");
-  assert.equal(screen.queryByRole('button', { name: '40 results' }), null);
-  assert.equal(screen.queryByText('No messages found.'), null);
+  assert.equal(screen.queryByRole('button', { name: more40 }) === null, true);
+  assert.equal(screen.queryByText('No messages found.') === null, true);
 });
 
 test('Tab then Enter on "more" keeps the results open and returns focus to the input', async () => {
   const { screen, fireEvent, act, waitFor } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(page(0), 40));
-  const more = await screen.findByRole('button', { name: '40 results' });
+  const more = await screen.findByRole('button', { name: more40 });
 
   // Tabbing moves focus from the input to the button; the results must outlive the close timer.
   act(() => more.focus());
@@ -240,7 +287,7 @@ test('focus leaving the widget still closes the results', async () => {
   document.body.appendChild(outside);
   try {
     rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-    const input = screen.getByRole('textbox');
+    const input = screen.getByRole('combobox');
     input.focus();
     await typeAndWaitForRequest(input, 'refund');
     await act(async () => pending.get('refund')!(['refund issued']));
@@ -257,7 +304,7 @@ test('picking a hit with the mouse closes the results', async () => {
   const { screen, act, fireEvent } = rtl;
   const picked: string[] = [];
   rtl.render(createElement(GlobalSearch, { onHit: (h: { messageId: string }) => picked.push(h.messageId) }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(['refund issued']));
@@ -276,7 +323,7 @@ test('picking a hit with the mouse closes the results', async () => {
 test('clicking the input after a pick or Escape shows the results again', async () => {
   const { screen, act, fireEvent } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(['refund issued']));
@@ -288,6 +335,8 @@ test('clicking the input after a pick or Escape shows the results again', async 
   fireEvent.click(input);
   assert.ok(await screen.findByRole('listbox'), 'clicking the input after a pick did not reopen the results');
 
+  fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 });
+  assert.ok(screen.queryByRole('listbox'), 'an Escape the input method processed closed the results');
   fireEvent.keyDown(input, { key: 'Escape' });
   assert.ok(!screen.queryByRole('listbox'), 'Escape left the results open');
   fireEvent.click(input);
@@ -297,7 +346,7 @@ test('clicking the input after a pick or Escape shows the results again', async 
 test('a click on the input while a keystroke search is pending sends that search once', async () => {
   const { screen, fireEvent } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   fireEvent.change(input, { target: { value: 'refund' } });
   fireEvent.click(input); // before the 300 ms debounce fires
@@ -308,7 +357,7 @@ test('a click on the input while a keystroke search is pending sends that search
 test('clicking the input after Escape cancelled a scope change searches the scope shown', async () => {
   const { screen, act, fireEvent, waitFor } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined, currentSessionId: 'sess-1' }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(['refund issued']));
@@ -325,7 +374,7 @@ test('a hit reached with Tab is picked with Enter or Space', async () => {
   const { screen, act, fireEvent } = rtl;
   const picked: string[] = [];
   rtl.render(createElement(GlobalSearch, { onHit: (h: { messageId: string }) => picked.push(h.messageId) }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(['refund issued']));
@@ -341,13 +390,28 @@ test('a hit reached with Tab is picked with Enter or Space', async () => {
 test('Escape with focus on "more" closes the results and is consumed', async () => {
   const { screen, act, fireEvent } = rtl;
   rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
-  const input = screen.getByRole('textbox');
+  const input = screen.getByRole('combobox');
   input.focus();
   await typeAndWaitForRequest(input, 'refund');
   await act(async () => pending.get('refund')!(page(0), 40));
-  const more = await screen.findByRole('button', { name: '40 results' });
+  const more = await screen.findByRole('button', { name: more40 });
   act(() => more.focus());
   // Unconsumed, the key would reach the Chats page handler and close the open conversation instead.
   assert.equal(fireEvent.keyDown(more, { key: 'Escape' }), false, 'Escape on "more" was not consumed');
   assert.ok(!screen.queryByRole('listbox'), 'Escape on "more" left the results open');
+});
+
+test('a hit shows its chat id and time as isolated runs, so a right-to-left page keeps them readable', async () => {
+  const { screen, act } = rtl;
+  rtl.render(createElement(GlobalSearch, { onHit: () => undefined }));
+  const input = screen.getByRole('combobox');
+  await typeAndWaitForRequest(input, 'alice');
+  await act(async () => pending.get('alice')!(['alice replied']));
+  const meta = (await screen.findByRole('listbox')).querySelector('.global-search-hit-meta');
+  assert.ok(meta, 'the hit has no meta line');
+  // A <bdi> takes its direction from its own text, so the Latin id and the digits stay in order inside Arabic or Hebrew text.
+  assert.deepEqual(
+    [...meta.querySelectorAll('bdi')].map(run => run.textContent),
+    ['chat-1@c.us', new Date(1_767_225_600 * 1000).toLocaleString()],
+  );
 });

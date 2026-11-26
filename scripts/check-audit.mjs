@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Dependency-audit gate for the ROOT tree, with a per-advisory allowlist.
+ * Dependency-audit gate for one npm tree, with a per-advisory allowlist.
  *
  * `npm audit --audit-level=high` is all-or-nothing: it fails on any high, and the only lever it
  * offers is lowering the threshold for EVERYTHING. That lever is the wrong one — the audit job
@@ -16,13 +16,16 @@
  *   2. An allowlist entry whose advisory no longer appears ALSO FAILS. A carve-out that outlives
  *      its cause is how a gate quietly narrows, so removing it is not left to anyone remembering.
  *
- * Scope: the root tree only. `dashboard/` keeps a plain `npm audit --audit-level=high`, because it
- * has nothing to excuse and should stay the stricter of the two.
+ * Scope: the tree it is started in. The root runs `npm run check:audit`; `dashboard/` and
+ * `sdk/javascript/` run this file from their own directory (`node ../scripts/check-audit.mjs`). An
+ * allowlist entry names the trees it excuses and both rules are applied tree by tree, so an entry
+ * neither excuses a tree it does not name nor stays in one that no longer reports the advisory.
  *
  * Run locally: `npm run check:audit`.
  */
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { dirname, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
@@ -30,8 +33,21 @@ import { fileURLToPath } from 'node:url';
  *
  * Keep this list empty whenever possible. An entry belongs here only when there is no patched
  * version to move to, the reachable path is understood, and the fix is upstream rather than ours.
+ * `trees` lists the directories it applies to, as repository paths with `.` for the root.
  */
-const ALLOWLIST = [];
+export const ALLOWLIST = [];
+
+const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+
+/** The tree a run audits: its working directory as a repository path, `.` for the root. */
+export function treeOf(cwd = process.cwd()) {
+  return relative(REPO_ROOT, realpathSync(cwd)).split(sep).join('/') || '.';
+}
+
+/** The entries that excuse an advisory in this tree. */
+export function allowlistFor(tree, allowlist = ALLOWLIST) {
+  return allowlist.filter(entry => entry.trees.includes(tree));
+}
 
 const BLOCKING = new Set(['high', 'critical']);
 
@@ -40,11 +56,18 @@ const BLOCKING = new Set(['high', 'critical']);
  * npm returns `{ error: { summary } }` (no `vulnerabilities`, no `metadata`) when the audit endpoint
  * is unreachable or, as npm retires the legacy audit endpoint, returns an error. That is NOT a clean
  * tree: reading it as one would find zero advisories and flag every allowlist entry as stale. A
- * genuinely clean report carries no `error` key (it has `vulnerabilities: {}` and `metadata`), so
- * keying on `error` leaves a normal clean run clean. Anything unparseable is wrapped as an error too.
+ * genuinely clean report carries no `error` key and has `vulnerabilities: {}` and `metadata`, which
+ * npm 7 and later write into every result. A payload missing either is not one this gate can read
+ * (npm 6's `advisories` map, or a changed format, would list a HIGH where it never looks), so it is
+ * unavailable too. Anything unparseable is wrapped as an error.
  */
 export function auditUnavailable(report) {
-  return report == null || typeof report !== 'object' || 'error' in report;
+  return (
+    report == null ||
+    typeof report !== 'object' ||
+    'error' in report ||
+    !('vulnerabilities' in report && 'metadata' in report)
+  );
 }
 
 /**
@@ -70,7 +93,8 @@ function runAuditOnce() {
 /**
  * Runs the audit, retrying once when the endpoint does not answer. A transient blip clears on the
  * retry; a retired or persistently-down endpoint returns the last error report, which the caller
- * turns into a loud skip rather than a false "stale allowlist" failure.
+ * turns into a loud skip (or, on a required path, a failure) rather than a false "stale allowlist"
+ * failure.
  */
 function runAudit() {
   const ATTEMPTS = 2;
@@ -107,8 +131,37 @@ export function collectAdvisories(report) {
   return found;
 }
 
+/**
+ * What to do when npm audit could not answer at all. On PR and push CI only the root-tree step
+ * skips, and the skip is raised as a warning annotation on GitHub Actions rather than a log line
+ * inside a green step. It does not keep the audit job green: the dashboard and SDK steps of ci.yml
+ * set CHECK_AUDIT_REQUIRED=1 and fail on the same outage. So does every other path that sets it
+ * (the release gate, the SDK publish and the weekly scan): publishing, or reporting a week clean,
+ * with no advisory checked is not a skip those paths may take. A re-run clears a transient outage.
+ */
+export function unavailableOutcome(summary, env = process.env) {
+  const required = env.CHECK_AUDIT_REQUIRED === '1';
+  const text = `npm audit endpoint is unavailable after a retry (${summary}); advisories were not checked this run.`;
+  const lines = [];
+  if (env.GITHUB_ACTIONS === 'true') {
+    // A workflow command ends at the first newline, and npm's summary can span several lines.
+    const message = text.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+    lines.push(
+      required
+        ? `::error title=check:audit could not run::${message}`
+        : `::warning title=check:audit skipped::${message}`,
+    );
+  }
+  lines.push(
+    required
+      ? `check:audit FAILED: ${text} The audit is required on this path (CHECK_AUDIT_REQUIRED=1).`
+      : `check:audit SKIPPED: ${text}`,
+  );
+  return { exitCode: required ? 1 : 0, lines };
+}
+
 /** The gate's verdict, split out so a spec can drive it without shelling out to npm. */
-export function evaluate(report, allowlist = ALLOWLIST) {
+export function evaluate(report, allowlist) {
   const advisories = collectAdvisories(report);
   const allowed = new Set(allowlist.map(a => a.id));
   const errors = [];
@@ -120,7 +173,7 @@ export function evaluate(report, allowlist = ALLOWLIST) {
       `${advisory.severity.toUpperCase()} ${advisory.id} in ${advisory.package}: ${advisory.title}\n` +
         `  ${advisory.url}\n` +
         '  Fix it, or — only if there is no patched version and the path is understood — add it to\n' +
-        '  ALLOWLIST in scripts/check-audit.mjs with a reason and a removeWhen.',
+        '  ALLOWLIST in scripts/check-audit.mjs with its trees, a reason and a removeWhen.',
     );
   }
 
@@ -128,7 +181,7 @@ export function evaluate(report, allowlist = ALLOWLIST) {
     if (advisories.has(entry.id)) continue;
     errors.push(
       `Stale allowlist entry ${entry.id} (${entry.package}): the advisory no longer appears in npm audit.\n` +
-        '  Remove it from ALLOWLIST in scripts/check-audit.mjs — an exception that outlives its cause\n' +
+        '  Take this tree off the entry in scripts/check-audit.mjs: an exception that outlives its cause\n' +
         '  narrows this gate for everything that comes after it.',
     );
   }
@@ -138,28 +191,28 @@ export function evaluate(report, allowlist = ALLOWLIST) {
 
 // Guarded so the spec can import the two functions above without running a real audit.
 //
-// Compare RESOLVED PATHS, not a hand-built file URL. `import.meta.url` is percent-encoded, so any
+// Compare REAL PATHS, not a hand-built file URL. `import.meta.url` is percent-encoded, so any
 // checkout path needing escaping (a space, a `#`, non-ASCII) made `file://${process.argv[1]}`
 // differ and the gate exited 0 having run no audit at all. On Windows it never matched: argv[1] is
 // a native path with backslashes and a drive letter. `fileURLToPath` decodes the URL to a native
-// path and `resolve` normalises argv[1], which is the comparison check-sdk-docs.mjs and
-// check-upstream-surface.mjs already use.
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// path and `realpathSync` resolves argv[1], symlinks included (Node realpaths the main module URL,
+// so an unresolved path through a symlink never matched).
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const report = runAudit();
 
-  // A registry that cannot answer the audit request must not be read as a clean tree, and blocking
-  // every merge while npm's audit endpoint is down (or being retired) is worse than the risk of a
-  // missed advisory for the duration. Skip loudly instead: the gate resumes the moment the endpoint
-  // answers, and a working audit still fails on any unexcused high or critical.
+  // A registry that cannot answer the audit request must not be read as a clean tree. On a merge
+  // path this step skips loudly rather than failing while npm's audit endpoint is down (or being
+  // retired). That keeps the root step from failing, not the audit job green: the dashboard and SDK
+  // steps require the audit and fail on the same outage. See unavailableOutcome.
   if (auditUnavailable(report)) {
-    console.warn(
-      `check:audit SKIPPED: npm audit endpoint is unavailable after a retry (${report?.error?.summary ?? 'no report'}). ` +
-        'Advisories were not checked this run.',
-    );
-    process.exit(0);
+    const outcome = unavailableOutcome(report?.error?.summary ?? 'no report');
+    for (const line of outcome.lines) console.log(line);
+    process.exit(outcome.exitCode);
   }
 
-  const errors = evaluate(report);
+  const tree = treeOf();
+  const excused = allowlistFor(tree);
+  const errors = evaluate(report, excused);
 
   if (errors.length > 0) {
     console.error('check:audit failed:\n');
@@ -167,9 +220,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(1);
   }
 
-  const excused = ALLOWLIST.length;
   console.log(
-    `check:audit passed — no unexcused high/critical advisories in the root tree` +
-      (excused > 0 ? ` (${excused} allowlisted: ${ALLOWLIST.map(a => a.id).join(', ')})` : ''),
+    `check:audit passed: no unexcused high/critical advisories in ${tree === '.' ? 'the root tree' : `${tree}/`}` +
+      (excused.length > 0 ? ` (${excused.length} allowlisted: ${excused.map(a => a.id).join(', ')})` : ''),
   );
 }

@@ -36,7 +36,10 @@
     "hoursAgo": "{{count}} 小時前",
     "hoursAgo_other": "{{count}} 小時前",
     "optional": "選填",
+    "fieldTooLong": "最多 {{max}} 個字元（目前 {{count}} 個）。",
     "language": "語言",
+    "changeLanguage": "切換語言",
+    "joinedName": "{{first}}，{{second}}",
     "back": "返回",
     "next": "下一步",
     "previous": "上一步",
@@ -46,21 +49,20 @@
     "refresh": "重新整理",
     "errorGeneric": "發生錯誤",
     "unknownError": "未知錯誤",
-    "retry": "重試"
+    "retry": "重試",
+    "copyFailed": "無法複製到剪貼簿"
   },
   "theme": {
     "light": "淺色",
     "dark": "深色",
     "system": "跟隨系統",
-    "label": "主題：{{value}}",
-    "appearance": "外觀",
-    "mode": "模式",
     "toggleTo": "切換到{{value}}"
   },
   "nav": {
     "dashboard": "控制面板",
     "sessions": "工作階段",
     "chats": "聊天",
+    "numberChecker": "號碼檢查",
     "webhooks": "Webhooks",
     "templates": "範本",
     "apiKeys": "API 金鑰",
@@ -70,8 +72,10 @@
     "logs": "記錄"
   },
   "chats": {
+    "edited": "已編輯",
     "media": {
       "location": "位置",
+      "contact": "聯絡人",
       "call": "通話",
       "callMissed": "未接來電",
       "callVideo": "視像通話",
@@ -79,7 +83,6 @@
       "omitted": "媒體",
       "image": "圖片"
     },
-    "subtitle": "即時傳送和回覆 WhatsApp 訊息",
     "noSessionsTitle": "沒有已連線的工作階段",
     "noSessionsDesc": "請先從 <1>工作階段</1> 選單連線一個 WhatsApp 工作階段，才能使用聊天功能。",
     "sessionLabel": "WhatsApp 工作階段",
@@ -88,11 +91,16 @@
     "loadingChats": "正在載入聊天...",
     "empty": "沒有聊天",
     "noMessageYet": "尚無訊息",
+    "draftLabel": "草稿：",
     "unreadBadge": "{{count}} 條未讀訊息",
     "unreadBadge_other": "{{count}} 條未讀訊息",
+    "markedUnread": "已標示為未讀",
     "loadingMessages": "正在載入訊息...",
     "loadingOlderMessages": "正在載入較舊的訊息...",
     "loadOlderMessagesError": "無法載入較舊的訊息。向上捲動重試。",
+    "loadOlderMessagesRetryHint": "向上捲動重試。",
+    "refreshMessagesError": "無法重新整理訊息。輕按重試。",
+    "refreshMessagesRetryHint": "輕按重試。",
     "noMessagesInChat": "尚無訊息。傳送第一則訊息即可開始！",
     "downloadDocument": "下載文件",
     "actions": {
@@ -121,7 +129,6 @@
       "unknownType": "未知類型"
     },
     "you": "你",
-    "youPrefix": "你：",
     "yesterday": "昨天",
     "attachTitle": "傳送檔案 / 圖片",
     "emojiTitle": "選擇表情符號",
@@ -167,6 +174,16 @@
       "backgroundColor": "背景顏色",
       "font": "字型",
       "fontDefault": "預設",
+      "fonts": {
+        "system": "系統",
+        "systemText": "系統文字",
+        "script": "手寫體",
+        "bold": "粗體",
+        "morningBreeze": "Morning Breeze",
+        "calistoga": "Calistoga",
+        "exo2": "Exo 2",
+        "courierPrime": "Courier Prime"
+      },
       "orLabel": "或",
       "post": "發佈",
       "posted": "狀態已發佈",
@@ -189,7 +206,8 @@
       "delete": "刪除訊息失敗",
       "clickButton": "點擊按鈕失敗",
       "fileTooLarge": "檔案過大（最大 18 MB）",
-      "searchHitSessionNotReady": "此訊息所屬的工作階段未連線"
+      "searchHitSessionNotReady": "此訊息所屬的工作階段未連線",
+      "searchHitChatNotListed": "在清單中找不到此訊息所屬的聊天"
     },
     "loadMessagesError": "無法載入訊息。請檢查伺服器日誌。",
     "messageStatus": {
@@ -198,6 +216,163 @@
       "delivered": "已送達",
       "read": "已讀",
       "failed": "傳送失敗"
+    },
+    "today": "今天",
+    "switchSession": "切換工作階段",
+    "searchMessages": "搜尋訊息",
+    "clearSearch": "清除搜尋",
+    "filters": {
+      "label": "篩選聊天",
+      "all": "全部",
+      "unread": "未讀",
+      "direct": "私人聊天",
+      "groups": "群組",
+      "unknown": "未知"
+    },
+    "noFilterResults": "沒有符合此篩選條件的聊天",
+    "contactInfo": "聯絡人資料",
+    "moreActions": "更多操作",
+    "copyChatId": "複製聊天 ID",
+    "chatIdCopied": "已複製聊天 ID",
+    "closeChat": "關閉聊天",
+    "phone": "電話號碼",
+    "chatId": "聊天 ID",
+    "newChat": {
+      "title": "新聊天",
+      "searchPlaceholder": "搜尋姓名或連國家代碼的號碼",
+      "startWithNumber": "開始與 {{number}} 聊天",
+      "contacts": "聯絡人",
+      "noContacts": "找不到聯絡人",
+      "loadingContacts": "正在載入聯絡人...",
+      "contactsError": "無法載入聯絡人",
+      "checking": "正在檢查號碼...",
+      "notOnWhatsApp": "{{number}} 未有註冊 WhatsApp",
+      "checkFailed": "無法檢查該號碼",
+      "numberHint": "請輸入連國家代碼的號碼，例如 +852 9123 4567"
+    },
+    "newGroup": {
+      "title": "新增群組",
+      "namePlaceholder": "群組名稱",
+      "participantsPlaceholder": "搜尋參與者或輸入號碼",
+      "addNumber": "加入 {{number}}",
+      "selected": "已選擇 {{count}} 個",
+      "create": "建立群組",
+      "created": "已建立群組「{{name}}」",
+      "createFailed": "無法建立群組",
+      "removeParticipant": "移除 {{name}}"
+    },
+    "sessionPicker": {
+      "searchPlaceholder": "搜尋工作階段...",
+      "noMatch": "沒有相符的工作階段",
+      "addTitle": "連結其他號碼",
+      "addHint": "建立工作階段並以 QR 碼連結"
+    },
+    "group": {
+      "info": "群組資訊",
+      "leave": "退出群組",
+      "leaveConfirm": "要退出群組「{{name}}」嗎？",
+      "left": "已退出「{{name}}」",
+      "leaveFailed": "無法退出群組",
+      "editTitle": "編輯群組",
+      "tabInfo": "資訊",
+      "tabParticipants": "成員",
+      "managedBy": "透過 {{session}} 管理",
+      "notAdmin": "在 {{session}} 中不是管理員",
+      "name": "群組名稱",
+      "picture": "群組頭像",
+      "pictureHint": "按此處選擇新的群組頭像。",
+      "readOnlyHint": "只有群組管理員可以修改此群組。",
+      "description": "描述",
+      "descriptionPlaceholder": "群組描述（選填）",
+      "save": "儲存變更",
+      "saved": "群組已更新",
+      "saveFailed": "無法儲存群組",
+      "loadFailed": "無法載入群組資訊",
+      "participantCount": "成員：{{count}}",
+      "admin": "管理員",
+      "owner": "建立者",
+      "makeAdmin": "設為管理員",
+      "removeAdmin": "取消管理員",
+      "remove": "移除",
+      "removeConfirm": "要將 {{name}} 移出群組嗎？",
+      "add": "新增",
+      "addPlaceholder": "新增附國家代碼的號碼",
+      "memberActionFailed": "操作失敗",
+      "leaveWarning": "退出後將不再收到該群組的訊息，只有群組管理員可以重新加入你。"
+    },
+    "rowActions": {
+      "actionsFor": "{{name}} 的操作",
+      "markUnread": "標為未讀",
+      "markUnreadFailed": "無法將聊天標為未讀",
+      "clear": "清除聊天",
+      "clearConfirm": "要刪除與 {{name}} 的聊天中的所有訊息嗎？",
+      "clearWarning": "聊天仍保留在清單中。閘道亦會刪除其儲存的訊息副本（包括媒體）；如有需要，請先匯出記錄。",
+      "cleared": "已清除與 {{name}} 的聊天",
+      "clearFailed": "無法清除聊天",
+      "delete": "刪除聊天",
+      "deleteConfirm": "要刪除與 {{name}} 的聊天嗎？",
+      "deleteWarning": "聊天會從清單中移除，閘道會刪除其儲存的訊息副本（包括媒體）。",
+      "deleted": "已刪除與 {{name}} 的聊天",
+      "deleteFailed": "無法刪除聊天",
+      "saveContact": "儲存聯絡人",
+      "renameContact": "重新命名聯絡人",
+      "firstName": "名字",
+      "lastName": "姓氏（選填）",
+      "contactSaved": "聯絡人已儲存",
+      "contactSaveFailed": "無法儲存聯絡人",
+      "pin": "將聊天置頂",
+      "unpin": "取消置頂",
+      "pinFailed": "無法置頂聊天。WhatsApp 最多只可置頂三個聊天。",
+      "unpinFailed": "無法取消置頂",
+      "pinnedLabel": "已置頂",
+      "mute": "將通知靜音",
+      "unmute": "取消靜音",
+      "mutedLabel": "已靜音",
+      "muteTitle": "將「{{name}}」靜音",
+      "muteHint": "其他參與者不會知道你已將聊天靜音。被提及時你仍會收到通知。",
+      "muteFailed": "無法更改通知設定",
+      "archive": "封存聊天",
+      "unarchive": "取消封存",
+      "archived": "聊天已封存",
+      "unarchived": "聊天已取消封存",
+      "archiveFailed": "無法更改封存",
+      "archivedEntry": "已封存",
+      "archivedTitle": "已封存的聊天",
+      "archiveEmpty": "沒有已封存的聊天",
+      "declined": "WhatsApp 拒絕了此變更。",
+      "block": "封鎖聯絡人",
+      "unblock": "解除封鎖",
+      "blockConfirm": "要封鎖 {{name}} 嗎？",
+      "blockWarning": "被封鎖的聯絡人將無法再致電給你或傳送訊息。",
+      "blocked": "已封鎖 {{name}}",
+      "unblocked": "已解除封鎖 {{name}}",
+      "blockFailed": "無法更改封鎖狀態",
+      "muteFor": {
+        "8h": "8 小時",
+        "1w": "1 星期",
+        "always": "永遠"
+      },
+      "saveContactUnavailable": "需要已知的電話號碼：此聊天只有私隱 ID（@lid）。"
+    },
+    "slash": {
+      "title": "快速回覆",
+      "hint": "Enter 插入反白的範本。準備好再傳送。",
+      "placeholder": "訊息或 /範本…",
+      "empty": "沒有相符範本",
+      "needsVars": "傳送前請先填寫範本中的佔位符。",
+      "loading": "正在載入範本… 載入完成前，Enter 暫不生效。",
+      "loadError": "無法載入範本",
+      "close": "關閉範本清單",
+      "more": "還有更多相符的範本。繼續輸入以縮小範圍。"
+    },
+    "roomSearch": {
+      "title": "搜尋訊息",
+      "placeholder": "搜尋",
+      "date": "跳至日期",
+      "clearDate": "清除日期",
+      "noDateHits": "當天沒有已載入的訊息",
+      "notLoaded": "早於此聊天中已載入的訊息。在聊天中向上捲動可載入較舊的訊息。",
+      "open": "在聊天中搜尋"
     }
   },
   "errorBoundary": {
@@ -263,9 +438,7 @@
   },
   "sessionStatus": {
     "created": "新增",
-    "idle": "閒置",
     "initializing": "正在啟動...",
-    "connecting": "正在連線...",
     "qr_ready": "掃描 QR",
     "ready": "已連線",
     "disconnected": "已中斷連線",
@@ -287,7 +460,8 @@
     },
     "empty": {
       "title": "找不到工作階段",
-      "description": "建立新工作階段即可開始"
+      "description": "建立新工作階段即可開始",
+      "filtered": "沒有符合搜尋或狀態篩選條件的工作階段。"
     },
     "create": {
       "title": "建立新工作階段",
@@ -347,7 +521,7 @@
       "configured": "{{host}} ({{type}})",
       "noProxy": "未設定代理",
       "hasCredentials": "憑證已儲存，但不會顯示。輸入完整的 URL 即可更改。",
-      "hint": "變更會在下次啟動工作階段時生效，不會套用至正在運作的連線。代理必須真實且可連線：無法連線的代理會令 QR 碼無法送達，啟動請求會傳回 504。",
+      "hint": "變更會在下次啟動工作階段時生效，不會套用至正在運作的連線。代理必須真實且可連線：無法連線的代理會令 QR 碼無法送達。在 whatsapp-web.js 上啟動請求會傳回 504，在 Baileys 上啟動會成功，但工作階段會持續重試。",
       "createHint": "只有在你的網絡無法直接連線 WhatsApp 時才需要。必須是真實且可連線的代理。",
       "invalidUrl": "請輸入有效的 http、https、socks4 或 socks5 代理 URL。",
       "saveSuccessTitle": "代理已儲存",
@@ -432,6 +606,8 @@
       "reachout_timelock": "新對話被封鎖",
       "tos_block": "被 WhatsApp 封鎖",
       "proxy_block": "連線被封鎖",
+      "passkey_required": "需要通行密鑰",
+      "passkey_required_note": "WhatsApp 要求使用通行密鑰來完成此裝置的連結。OpenWA 無法回應該要求，因此使用新的代碼重試也無法完成連結。",
       "until": "至 {{date}}"
     }
   },
@@ -446,15 +622,19 @@
     "selectSession": "選擇工作階段...",
     "session": "工作階段",
     "events": "事件",
+    "noEvents": "請至少選擇一個事件。",
+    "urlInvalid": "請輸入以 http:// 或 https:// 開頭的完整地址，例如 https://example.com/webhook。",
     "available": "可用事件",
     "saveChanges": "儲存變更",
     "filters": {
       "title": "篩選條件（選填）",
       "hint": "僅當所有條件都符合時才觸發。適用於訊息事件。",
+      "incomplete": "請為每個篩選條件填寫值，且條件最多 20 個、每個條件最多 100 個值、每個 ID 最多 128 個字元、文字最多 1000 個字元。",
       "badge": "{{count}} 個篩選條件",
       "badge_other": "{{count}} 個篩選條件",
       "addCondition": "新增條件",
       "removeCondition": "移除條件",
+      "removeValue": "移除 {{value}}",
       "caseSensitive": "區分大小寫",
       "contactPlaceholder": "號碼或 WhatsApp ID...",
       "textPlaceholder": "要符合的文字...",
@@ -484,11 +664,9 @@
       "valueLabel": "篩選值"
     },
     "columns": {
-      "url": "URL",
       "events": "事件",
       "session": "工作階段",
-      "status": "狀態",
-      "actions": "操作"
+      "status": "狀態"
     },
     "empty": {
       "title": "尚未設定 Webhook",
@@ -506,6 +684,7 @@
       "updateFailed": "更新 Webhook 失敗：{{message}}",
       "testOk": "Webhook 測試成功！狀態：{{status}}",
       "testFailed": "Webhook 測試失敗：{{message}}",
+      "testStatus": "接收端回應 HTTP {{status}}",
       "testError": "測試 Webhook 失敗：{{message}}"
     },
     "actions": {
@@ -517,6 +696,7 @@
       "message.received": "收到訊息時",
       "message.sent": "傳送訊息時",
       "message.ack": "訊息的送達或已讀狀態變更時",
+      "message.receipt": "你傳送的群組或狀態訊息被每位接收者送達、閱讀或播放時（僅限 Baileys；不包含在 * 中）",
       "message.failed": "發出的訊息傳送失敗時",
       "message.revoked": "訊息被收回時",
       "message.reaction": "新增、變更或移除回應時",
@@ -528,16 +708,45 @@
       "session.reconnect_loop": "工作階段反覆重新連線失敗時",
       "session.restriction": "WhatsApp 限制帳戶或解除限制時",
       "presence.update": "已訂閱的聊天上線、正在輸入或離線時",
+      "event.response": "嘉賓回覆 WhatsApp 活動邀請時（參加、不參加、可能參加）（僅限 Baileys）",
+      "poll.vote": "有人在投票中選擇或取消選項時",
       "group.join": "有成員加入或被加入群組時",
       "group.leave": "有成員退出或被移出群組時",
       "group.update": "群組名稱、描述或設定變更時",
       "group.join_request": "有人申請加入此工作階段管理的群組時",
       "call.received": "來電開始響鈴時",
-      "call.accepted": "來電被接聽時",
-      "call.rejected": "來電被拒接時",
-      "call.missed": "來電未接聽時",
+      "call.accepted": "來電被接聽時（僅限 Baileys）",
+      "call.rejected": "來電被拒接時（僅限 Baileys）",
+      "call.missed": "來電未接聽時（僅限 Baileys）",
       "status.received": "聯絡人發佈狀態時",
-      "all": "所有事件"
+      "all": "除 message.receipt 外的所有事件（message.receipt 須明確指定）"
+    },
+    "auth": {
+      "title": "傳送驗證",
+      "hint": "選填。儲存後，已儲存的值不會再次顯示。",
+      "editHint": "已儲存的密鑰及標頭永遠不會顯示。保持此部分不變即可保留它們。",
+      "secret": "簽署密鑰",
+      "secretHint": "16 至 255 個字元。每次傳送都會在 X-OpenWA-Signature 標頭中附上 HMAC-SHA256 簽署。",
+      "secretKeepPlaceholder": "留空以保留目前的密鑰",
+      "generateSecret": "產生",
+      "copySecret": "複製",
+      "secretCopied": "已複製簽署密鑰",
+      "removeSecret": "停止為傳送簽署（移除密鑰）",
+      "headers": "自訂標頭",
+      "headerName": "標頭名稱",
+      "headerValue": "標頭值",
+      "addHeader": "新增標頭",
+      "removeHeader": "移除標頭",
+      "replaceHeaders": "取代自訂標頭",
+      "replaceHint": "這些列會取代所有已儲存的標頭。沒有任何列時，已儲存的標頭會被移除。",
+      "errors": {
+        "headerName": "標頭名稱只可包含字母、數字及連字號。",
+        "headerValue": "標頭值最多 1024 個字元，不可包含控制字元或 Latin-1 以外的字元。",
+        "headerReserved": "Content-Type、User-Agent、X-OpenWA-* 及連線類標頭由閘道設定，不可使用。",
+        "headerDuplicate": "每個標頭名稱只可使用一次。",
+        "tooMany": "最多允許 50 個自訂標頭。",
+        "secretLength": "簽署密鑰長度必須為 16 至 255 個字元。"
+      }
     }
   },
   "templates": {
@@ -571,6 +780,7 @@
     },
     "empty": {
       "title": "未儲存任何範本",
+      "noMatch": "沒有符合搜尋條件的範本。",
       "description": "建立可重用的範本，加快常用回覆和通知的速度。",
       "noSessionsTitle": "沒有可用的工作階段",
       "noSessionsDesc": "請先建立 WhatsApp 工作階段，才能新增範本。",
@@ -596,7 +806,9 @@
     "modalTitle": "建立 API 金鑰",
     "createdTitle": "API 金鑰已建立",
     "createdHint": "請立即複製此金鑰。之後將無法再次查看。",
+    "copyKey": "複製金鑰",
     "namePlaceholder": "例如：Production Key",
+    "nameTooShort": "請至少輸入 3 個字元。",
     "rolesTitle": "角色參考",
     "roles": {
       "admin": "管理員",
@@ -615,11 +827,13 @@
       "status": "狀態",
       "lastUsed": "上次使用",
       "actions": "操作",
-      "sessions": "工作階段"
+      "sessions": "工作階段",
+      "restrictions": "限制"
     },
     "statuses": {
       "active": "活躍",
-      "revoked": "已撤銷"
+      "revoked": "已撤銷",
+      "expired": "已過期"
     },
     "empty": {
       "title": "尚未建立 API 金鑰",
@@ -631,16 +845,16 @@
     "confirm": {
       "deleteTitle": "刪除 API 金鑰",
       "revokeTitle": "撤銷 API 金鑰",
-      "deleteMessage": "確定要永久刪除 <strong>{{name}}</strong> 嗎？此操作無法復原。",
-      "revokeMessage": "確定要撤銷 <strong>{{name}}</strong> 嗎？它將無法再使用。",
+      "deleteMessage": "確定要永久刪除 <name/> 嗎？此操作無法復原。",
+      "revokeMessage": "確定要撤銷 <name/> 嗎？它將無法再使用。",
+      "signedIn": "此控制台正以此金鑰登入。撤銷或刪除此金鑰會令你登出。",
       "delete": "刪除",
       "revoke": "撤銷"
     },
     "actions": {
-      "copy": "複製",
       "revoke": "撤銷",
       "delete": "刪除",
-      "editSessions": "編輯工作階段"
+      "edit": "編輯存取權限"
     },
     "sessions": {
       "label": "工作階段存取",
@@ -648,10 +862,38 @@
       "all": "全部工作階段",
       "empty": "尚未有工作階段。建立後，此密鑰便可存取全部工作階段。",
       "restricted": "已選 {{count}} 個",
-      "editTitle": "編輯工作階段存取",
       "save": "儲存",
       "choose": "選擇工作階段",
       "leaveAll": "保留為全部工作階段"
+    },
+    "edit": {
+      "title": "編輯金鑰存取權限",
+      "signedIn": "此控制台正以此金鑰登入。更改其角色、IP 位址、聊天或到期時間可能會令你登出。"
+    },
+    "restrictions": {
+      "none": "無",
+      "ips": "IP：{{count}}",
+      "chats": "聊天：{{count}}",
+      "expires": "{{date}} 到期",
+      "expired": "已於 {{date}} 過期"
+    },
+    "ips": {
+      "label": "允許的 IP 位址（選填）",
+      "hint": "每行一個 IP 位址或 CIDR 範圍。留空則接受任何位址。",
+      "invalid": "不是 IPv4 位址或 CIDR 範圍：{{value}}"
+    },
+    "chats": {
+      "label": "聊天存取（選填）",
+      "hint": "每行一個聊天：以 @g.us 結尾的群組 ID、以 @c.us 或 @lid 結尾的聯絡人 ID，或電話號碼。留空則允許所有聊天。受聊天限制的金鑰只可使用對此類金鑰開放的路由；透過事件 WebSocket 及 MCP 的存取亦僅限於這些聊天。",
+      "lidHint": "@lid 項目亦會放行目前對應到它的電話號碼。如該號碼轉給了他人，此金鑰便能接觸到對方：聯絡人更換號碼時，請檢查此金鑰。",
+      "invalid": "不是聊天 ID 或電話號碼：{{value}}",
+      "tooMany": "聊天過多（{{count}}）：一個金鑰最多可列出 {{max}} 個。"
+    },
+    "expiry": {
+      "label": "到期時間（選填）",
+      "hint": "使用此瀏覽器的時區。留空則金鑰永不過期。",
+      "clear": "移除到期時間",
+      "invalid": "請填寫不晚於 9999 年的完整日期和時間，或清空此欄位使金鑰永不過期。"
     }
   },
   "logs": {
@@ -781,6 +1023,7 @@
     "groupsSentSummary": "已傳送 {{sent}}/{{total}}",
     "groupSendCancelled": "{{count}} 個，已取消",
     "groupSendStopped": "{{count}} 個，在 HTTP {{status}} 後停止",
+    "groupSendStoppedNoAnswer": "{{count}} 個，已停止：閘道沒有回應",
     "response": {
       "timestamp": "時間戳記",
       "messageId": "訊息 ID",
@@ -791,6 +1034,7 @@
     },
     "sendFailed": "傳送訊息失敗",
     "notOnWhatsApp": "此號碼未在 WhatsApp 註冊",
+    "tooLong": "超過 {{max}} 位數字不是一個電話號碼。請只輸入一個號碼。",
     "batch": {
       "status": {
         "pending": "等候中",
@@ -802,6 +1046,124 @@
       "progress": "已發送 {{sent}}/{{total}} · {{failed}} 失敗 · {{pending}} 待發送",
       "cancel": "取消批次",
       "cancelling": "取消中..."
+    }
+  },
+  "numberChecker": {
+    "subtitle": "靜默驗證電話號碼是否擁有有效的 WhatsApp 帳戶，無需傳送任何訊息",
+    "zeroMessages": "零訊息傳送",
+    "noSession": {
+      "title": "沒有已連線的 WhatsApp 工作階段。",
+      "desc": "要檢查電話號碼，OpenWA 至少需要一個已通過驗證的工作階段。",
+      "goToSessions": "前往工作階段"
+    },
+    "tabs": {
+      "single": "單一檢查",
+      "bulk": "批量號碼檢查"
+    },
+    "session": {
+      "label": "WhatsApp 工作階段",
+      "none": "沒有就緒的工作階段",
+      "hint": "查詢會透過此已連線的 WhatsApp 帳戶發出。"
+    },
+    "single": {
+      "title": "檢查單一帳戶",
+      "phoneLabel": "電話號碼",
+      "phonePlaceholder": "例如：919876543210 或 6281234567890",
+      "check": "檢查",
+      "checking": "正在檢查...",
+      "tooLong": "超過 {{max}} 位數字不是一個電話號碼。請一次檢查一個號碼。",
+      "autoPrefix": "為 10 位號碼自動加上前綴 <strong>+91</strong>（12 位號碼保持原樣）",
+      "silent": "<strong>完全靜默：</strong>此檢查會直接查詢 WhatsApp 的號碼註冊資料，對方不會收到任何通知、提示音或訊息。",
+      "resultTitle": "驗證結果",
+      "querying": "正在查詢 WhatsApp 伺服器...",
+      "empty": "輸入電話號碼並點擊「檢查」，即可查看其 WhatsApp 狀態。"
+    },
+    "preview": {
+      "prefixed": "將以 <strong>+{{number}}</strong> 檢查（10 位數字 → 已自動加上前綴 91）",
+      "kept": "將以 <strong>+{{number}}</strong> 檢查（12 位數字 → 保持原樣）",
+      "digits": "將以 <strong>+{{number}}</strong> 檢查（{{digits}} 位數字）"
+    },
+    "prefixHint": {
+      "single": "為 10 位號碼，以及以 0 開頭的 11 位號碼加上 +91。以 + 或 00 開頭的號碼保持原樣。",
+      "bulk": "為 10 位號碼（例如 96...），以及以 0 開頭的 11 位號碼加上 +91。以 + 或 00 開頭的號碼保持原樣。",
+      "off": "號碼按輸入內容原樣檢查，只保留數字，因此請包含國家代碼。"
+    },
+    "result": {
+      "registered": "已在 WhatsApp 註冊",
+      "notRegistered": "未註冊",
+      "avatarAlt": "頭像",
+      "status": "狀態",
+      "active": "有效帳戶",
+      "none": "找不到帳戶",
+      "jid": "WhatsApp JID",
+      "copyJid": "複製 JID",
+      "copy": "複製",
+      "copied": "已複製",
+      "checkedAt": "檢查時間",
+      "openTester": "前往訊息測試器"
+    },
+    "recent": {
+      "title": "最近檢查記錄",
+      "clear": "清除歷史記錄"
+    },
+    "table": {
+      "phone": "電話號碼",
+      "status": "WhatsApp 狀態",
+      "id": "WhatsApp ID",
+      "time": "時間"
+    },
+    "status": {
+      "registered": "已註冊",
+      "unregistered": "未註冊",
+      "notRegistered": "未註冊",
+      "failed": "失敗"
+    },
+    "bulk": {
+      "title": "批量號碼檢查",
+      "delayLabel": "安全間隔延遲（毫秒）",
+      "delay1": "1000 毫秒 / 1 秒（建議）",
+      "delay2": "2000 毫秒 / 2 秒（更安全）",
+      "delay3": "3000 毫秒 / 3 秒（大批量更安全）",
+      "delayHint": "每次查詢之間會等待一段時間，以免超出閘道的請求限制（預設每分鐘 100 次）。如果閘道拒絕後續查詢，本次批量檢查將會停止。",
+      "countryRule": "國家代碼規則",
+      "autoPrefix": "為 10 位號碼自動加上前綴 <strong>+91</strong>（印度）",
+      "numbersLabel": "待檢查號碼（每行一個，或以逗號分隔）",
+      "numbersHint": "貼上含國家代碼的電話號碼，每行一個，或以逗號分隔。每次最多 {{max}} 個號碼。",
+      "parsed": "已識別 <strong>{{count}}</strong> 個不重複號碼",
+      "parsed_other": "已識別 <strong>{{count}}</strong> 個不重複號碼",
+      "tenDigitAdded": "（{{ten}} 個 10 位號碼 → 已加上 +91）",
+      "tenDigitAddedPreserved": "（{{ten}} 個 10 位號碼 → 已加上 +91，{{twelve}} 個 12 位號碼原樣保留）",
+      "tooMany": "號碼過多：已識別 {{parsed}} 個，每次最多 {{max}} 個。請刪減 {{excess}} 個後再開始。",
+      "tooLong": "已略過，超過 {{max}} 位數字（不是一個號碼）：{{count}}。請每行只寫一個號碼。",
+      "start": "開始批量檢查",
+      "stop": "停止檢查",
+      "export": "匯出結果（CSV）",
+      "exportHint": "檔案包含每一位數字。試算表可能把長號碼顯示為 9.19612E+11，或去掉開頭的 0；請匯入該檔案，並將 Phone Number 欄設為文字，以保持原樣。",
+      "stoppedTitle": "批量檢查已停止",
+      "checked": "已檢查",
+      "remaining": "剩餘",
+      "all": "全部"
+    },
+    "stopped": {
+      "reason409": "工作階段未連線",
+      "reason429": "已達到閘道的速率限制",
+      "reason503": "WhatsApp 沒有回應查詢",
+      "reasonReloading": "WhatsApp Web 正在重新載入頁面",
+      "reasonOther": "閘道拒絕了一次查詢",
+      "partial": "{{reason}}（HTTP {{status}}）。已在第 {{attempted}} 個號碼處停止（共 {{total}} 個），其餘 {{count}} 個號碼未查詢。請稍後再試。",
+      "partial_other": "{{reason}}（HTTP {{status}}）。已在第 {{attempted}} 個號碼處停止（共 {{total}} 個），其餘 {{count}} 個號碼未查詢。請稍後再試。",
+      "noAnswer": "閘道沒有回應。已在第 {{attempted}} 個號碼處停止（共 {{total}} 個）。請稍後再試。",
+      "last": "{{reason}}（HTTP {{status}}）。最後一次查詢失敗。請稍後再試。"
+    },
+    "toast": {
+      "enterNumber": "請輸入要檢查的電話號碼。",
+      "noSession": "沒有就緒的 WhatsApp 工作階段。",
+      "checkFailed": "檢查失敗",
+      "unknownError": "未知的查詢錯誤",
+      "lookupFailed": "查詢失敗",
+      "enterNumbers": "請輸入有效的電話號碼（每行一個，或以逗號分隔）。",
+      "completed": "已完成 {{count}} 個號碼的檢查。",
+      "completed_other": "已完成 {{count}} 個號碼的檢查。"
     }
   },
   "infrastructure": {
@@ -826,7 +1188,7 @@
       "sslRejectUnauthorized": "驗證 SSL 憑證",
       "sslRejectUnauthorizedDesc": "拒絕自簽署或無效的憑證。對於使用自簽署憑證的託管 Postgres（Supabase、Heroku、Render、Railway），請關閉此項。",
       "migrationsTitle": "資料庫遷移",
-      "migrationsStatus": "結構會透過 TypeORM 自動同步",
+      "migrationsStatus": "待處理的遷移會在啟動時自動套用",
       "migrationsHint": "遷移會自動管理。手動遷移請使用 CLI。"
     },
     "engine": {
@@ -849,7 +1211,7 @@
     "redis": {
       "title": "Redis",
       "enable": "啟用 Redis",
-      "enableDesc": "快取、工作階段儲存及 BullMQ 佇列需要 Redis",
+      "enableDesc": "用於快取、BullMQ 佇列、速率限制計數器及多節點 WebSocket 分發",
       "useBuiltIn": "使用內置 Redis 容器",
       "builtInDesc": "OpenWA 會為你管理 Redis 容器",
       "queueTitle": "啟用 BullMQ 佇列系統",
@@ -861,7 +1223,7 @@
       "failed": "失敗",
       "viewBullMq": "查看 Bull MQ 控制面板",
       "disabledTitle": "Redis 已停用",
-      "disabledDesc": "啟用 Redis 以使用快取、工作階段儲存及 BullMQ 訊息佇列。",
+      "disabledDesc": "啟用 Redis 以使用快取、BullMQ 訊息佇列、速率限制計數器及多節點 WebSocket 分發。",
       "passwordOptional": "（選填）",
       "bullMqUrlCopied": "已複製 Bull MQ 儀表板網址",
       "bullMqUrlHint": "請使用 ADMIN API 金鑰開啟 — 瀏覽器分頁無法進行身份驗證。"
@@ -895,27 +1257,34 @@
       "successTitle": "✅ 伺服器就緒",
       "errorTitle": "❌ 重新啟動失敗",
       "idleDesc": "設定已儲存到 <code>.env.generated</code>。<br/>需要重新啟動伺服器才能套用變更。",
+      "stopsContainers": "重新啟動亦會停止以下內置容器，它們會連同數據一併保留，不會被刪除：",
       "later": "稍後重新啟動",
       "now": "立即重新啟動",
       "restartingMsg": "伺服器正在重新啟動... {{count}} 秒",
       "checking": "正在檢查伺服器狀態...",
       "dontClose": "請不要關閉此視窗",
       "successMsg": "伺服器已重新上線！頁面將自動重新載入。",
-      "errorMsg": "伺服器在 30 秒後仍未回應。請檢查 Docker 記錄並手動重新啟動。",
+      "errorMsg": "伺服器沒有回應。請檢查 Docker 記錄並手動重新啟動。",
+      "outcomeUnknown": "伺服器回應前代理傳回了錯誤，因此無法確定重新啟動是否正在進行。請在一分鐘後重新載入頁面查看。",
       "reload": "重新載入頁面"
     },
     "toasts": {
       "saveFailed": "儲存失敗"
     },
     "envPinNote": "已由環境變數 {{name}} 鎖定 — 這是正在運行的值；在取消設定該變數之前，儀表板的變更不會生效。",
+    "envPinFlagNote": "已由環境變數 {{name}} 鎖定：只要其值為 true 且此服務正在使用，即使此開關已關閉，內置容器仍會在每次伺服器啟動時啟動。",
     "pendingRestartNote": "已儲存，但尚未生效 — 請重新啟動伺服器以套用此變更。",
+    "pendingBuiltInNote": "已儲存，但尚未生效：伺服器目前使用外部服務，重新啟動後將切換為內置容器。",
+    "pendingExternalNote": "已儲存，但尚未生效：伺服器目前使用內置容器，重新啟動後將切換為外部服務。",
     "migration": {
       "title": "請注意 — 此操作會更改資料後端",
       "dbWarning": "新資料庫會以空白狀態啟動。請立即下載目前資料的備份（趁仍在舊資料庫時），然後在重新啟動後還原。",
       "storageWarning": "現有的媒體檔案不會自動移至新的儲存後端；它們會保留在舊位置。",
       "downloadBackup": "請先下載備份",
       "backupTitle": "資料備份與還原",
-      "backupHint": "在切換資料庫前，請將所有資料匯出為 JSON，然後在切換後再匯入。備份以明文包含 webhook 密鑰及代理憑證 — 請妥善保存，並在還原後刪除。",
+      "backupHint": "在切換資料庫前，請將所有資料匯出為 JSON，然後在切換後再匯入。備份不包含 webhook 簽署密鑰、webhook 自訂標頭及代理憑證，還原後請重新輸入。整合實例密鑰預設會略過，僅在勾選下方選項時才會包含。",
+      "includePluginSecrets": "包含外掛實例密鑰",
+      "includePluginSecretsHint": "以明文包含整合入口密鑰及外掛機密設定欄位。請妥善保存檔案，並在還原後刪除。",
       "export": "匯出資料",
       "import": "匯入資料",
       "exportFailed": "無法匯出資料",
@@ -963,7 +1332,7 @@
     "config": {
       "title": "設定 {{name}}",
       "noOptions": "此外掛沒有可用設定選項",
-      "uiHandshakeError": "外掛設定介面未初始化。如有可用的結構表單，請使用下方表單。",
+      "uiHandshakeError": "外掛設定介面未初始化。",
       "save": "儲存設定",
       "addItem": "新增",
       "tabConfig": "設定",
@@ -994,11 +1363,12 @@
       "healthFail": "健康檢查失敗",
       "healthError": "健康檢查錯誤",
       "savedTitle": "設定已儲存",
-      "savedDesc": "需要重新啟動伺服器以套用變更。",
+      "savedDesc": "變更無需重新啟動伺服器即可生效。",
       "saveFailed": "儲存失敗",
       "installed": "外掛已安裝",
       "installFailed": "安裝失敗",
       "uninstalled": "外掛已解除安裝",
+      "uninstalledWithWarning": "外掛已解除安裝，但有警告",
       "uninstallFailed": "解除安裝失敗",
       "enableFailedTitle": "啟用失敗",
       "disableFailedTitle": "停用失敗",
@@ -1099,7 +1469,7 @@
   },
   "search": {
     "placeholder": "搜尋訊息…",
-    "results": "{{count}} 個結果",
+    "loadMore": "顯示更多（{{shown}}/{{total}}）",
     "empty": "未找到訊息。",
     "error": "搜尋失敗。請重試。",
     "unavailable": "搜尋未設定。",

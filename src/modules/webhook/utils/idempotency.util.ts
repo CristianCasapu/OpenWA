@@ -20,45 +20,64 @@ function hashData(data: Record<string, unknown>): string {
 }
 
 /**
+ * The message part of a `msg_` or `rev_` key: the id the engine reported, or, when it could not read one
+ * (whatsapp-web.js reports the empty string), a part that belongs to this dispatch. An unreadable id names no
+ * message, so one value shared by all of them would make every such message one event to a receiver and one
+ * row in the outbox. `occurrence` is empty only for a caller that mints none, which then gets a hash of the payload.
+ */
+function messageKeyPart(data: Record<string, unknown>, occurrence: string): string {
+  for (const candidate of [data.id, data.messageId]) {
+    const id = toStr(candidate, '');
+    if (id.trim()) return id;
+  }
+  return `noid${occurrence || `_${hashData(data)}`}`;
+}
+
+/**
  * Generate an idempotency key based on event type and data.
  * Same event with same data will produce the same key (deterministic).
  *
  * @remarks
  * Stable message keys are content-based (keyed on the unique message id), so two deliveries of the
- * same logical message dedupe. Recurring events (message edits/reactions and session lifecycle
- * transitions) can repeat with identical content, so they are salted with `occurredAt` (captured ONCE
+ * same logical message dedupe. A message whose id could not be read has nothing to dedupe on and is
+ * keyed per dispatch instead. Recurring events (message edits/reactions and session lifecycle
+ * transitions) can repeat with identical content, so they are salted with `occurrenceId` (minted ONCE
  * per dispatch and reused across retries): distinct occurrences get distinct keys while retries of
  * the same occurrence stay stable.
  *
- * @param occurredAt - ISO timestamp captured once per dispatch; salts recurring occurrence keys.
+ * @param occurrenceId - Unique id minted once per dispatch; salts recurring occurrence keys.
  */
-export function generateIdempotencyKey(event: string, data: Record<string, unknown>, occurredAt?: string): string {
-  // Only recurring occurrence keys consume this salt; stable message and QR keys ignore it.
-  const occurrence = occurredAt ? `_${occurredAt}` : '';
+export function generateIdempotencyKey(event: string, data: Record<string, unknown>, occurrenceId?: string): string {
+  // Only recurring occurrence keys and the keys of messages with no readable id consume this salt; stable message
+  // and QR keys ignore it.
+  const occurrence = occurrenceId ? `_${occurrenceId}` : '';
   switch (event) {
     case 'message.received':
     case 'message.sent':
-      // Dispatched payload is an IncomingMessage, which carries `id`; fall back to a legacy `messageId`.
-      // Resolve the value before toStr() — toStr() returns a truthy 'unknown' fallback, so chaining with
-      // `||` would short-circuit before reaching the second field.
+      // Dispatched payload is an IncomingMessage, which carries `id`; fall back to a legacy `messageId`
+      // (messageKeyPart, which also keys a message whose id could not be read).
       // Scope by sessionId: waMessageIds are unique per account, not globally, so two
       // sessions could otherwise collide on the same key and wrongly dedupe each other's events.
-      return `msg_${toStr(data.sessionId)}_${toStr(data.id ?? data.messageId)}`;
+      return `msg_${toStr(data.sessionId)}_${messageKeyPart(data, occurrence)}`;
 
     case 'message.ack':
       // Message ID + delivery status together are unique. Key on the neutral `status`; fall back to
       // the legacy `ack` integer for backward compatibility with older payloads.
       return `ack_${toStr(data.sessionId)}_${toStr(data.id ?? data.messageId)}_${toStr(data.status ?? data.ack, '0')}`;
 
+    case 'message.receipt':
+      // One receipt per recipient and status: the participant keeps two members' `read` apart.
+      return `receipt_${toStr(data.sessionId)}_${toStr(data.id ?? data.messageId)}_${toStr(data.participant)}_${toStr(data.status)}`;
+
     case 'message.failed':
       return `failed_${toStr(data.sessionId)}_${toStr(data.id ?? data.messageId)}_${toStr(data.status ?? data.ack, '0')}`;
 
     case 'message.revoked':
-      return `rev_${toStr(data.sessionId)}_${toStr(data.id ?? data.messageId)}`;
+      return `rev_${toStr(data.sessionId)}_${messageKeyPart(data, occurrence)}`;
 
     case 'message.edited':
       // Editing the same message multiple times should produce different idempotency keys.
-      // Salt with occurredAt (captured once per dispatch, reused across retries) so distinct occurrences
+      // Salt with occurrenceId (minted once per dispatch, reused across retries) so distinct occurrences
       // get distinct keys, while retries of the same delivery stay stable.
       return `edit_${toStr(data.sessionId)}_${toStr(data.messageId)}${occurrence}`;
 
@@ -66,7 +85,7 @@ export function generateIdempotencyKey(event: string, data: Record<string, unkno
       // A reaction carries no unique id and is a read-modify-write of the message's reactions map; the
       // same sender can re-apply the same emoji over time (👍 → remove → 👍). Keying on
       // (sender, target message) alone would collapse a genuine re-reaction onto the earlier one, so salt
-      // with occurredAt (captured once per dispatch, reused across retries): distinct occurrences get
+      // with occurrenceId (minted once per dispatch, reused across retries): distinct occurrences get
       // distinct keys while retries of the same delivery stay stable.
       return `react_${toStr(data.sessionId)}_${toStr(data.messageId)}_${toStr(data.senderId)}${occurrence}`;
 
@@ -109,17 +128,33 @@ export function generateIdempotencyKey(event: string, data: Record<string, unkno
       // is already distinct — no occurrence salt, matching call.received's stable key.
       return `call_${toStr(data.sessionId)}_${toStr(data.callId)}_${toStr(data.outcome)}`;
 
+    case 'event.response':
+      // Each RSVP is its own message with its own id, and a changed answer is a new RSVP with a new
+      // id, so (session, RSVP id) is already unique per occurrence and stable across retries.
+      return `rsvp_${toStr(data.sessionId)}_${toStr(data.responseMessageId)}`;
+
+    case 'poll.vote':
+      // A vote carries no id of its own, but each change of a voter's selection is stamped by the
+      // voter's clock in milliseconds, so (session, poll, voter, timestampMs) is distinct per change and
+      // stable across retries. The selection is hashed in as well, and the whole second stays the
+      // fallback for a payload without the millisecond stamp: a voter flipping A, B, A within one second
+      // would otherwise send the third change under the key of the first, and a receiver that dedupes on
+      // the key would end on B.
+      return `vote_${toStr(data.sessionId)}_${toStr(data.pollMessageId)}_${toStr(data.voterId)}_${toStr(data.timestampMs ?? data.timestamp)}_${hashData({ selectedOptions: data.selectedOptions ?? null })}`;
+
     case 'presence.update':
       // Keyed on the chat and salted per occurrence. Only genuine state CHANGES are dispatched, and
       // a contact who types, stops, and types again produces the same payload each time — content
       // hashing would collapse that back into one delivery and hide the very transitions the event
-      // exists to report.
-      return `pres_${toStr(data.sessionId)}_${toStr(data.chatId)}${occurrence}`;
+      // exists to report. The participants are hashed in as well: two group members changing state
+      // in the same millisecond are two events and must not share a key. Pre-stringified for the
+      // same reason as group.update below.
+      return `pres_${toStr(data.sessionId)}_${toStr(data.chatId)}_${hashData({ participants: JSON.stringify(data.participants ?? null) })}${occurrence}`;
 
     case 'group.join':
       // A membership change carries no unique id and repeats with identical content (the same user
       // leaves and rejoins the same group). Key on the affected participants and salt with
-      // occurredAt (captured once per dispatch, reused across retries) so a genuine re-join is not
+      // occurrenceId (minted once per dispatch, reused across retries) so a genuine re-join is not
       // deduped onto the earlier delivery.
       return `grp_${toStr(data.groupId)}_${hashData({ participants: data.participantIds })}_join${occurrence}`;
 
@@ -141,7 +176,7 @@ export function generateIdempotencyKey(event: string, data: Record<string, unkno
 
     case 'call.received':
       // A call id is unique per call, so keying on (session, callId) gives each occurrence a
-      // distinct key with no occurredAt salt, while retries of the same dispatch regenerate the
+      // distinct key with no occurrenceId salt, while retries of the same dispatch regenerate the
       // same key (same stability contract as the message.* keys). Scoped by sessionId like `msg_`.
       return `call_${toStr(data.sessionId)}_${toStr(data.callId)}`;
 

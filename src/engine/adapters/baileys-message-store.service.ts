@@ -7,11 +7,7 @@ import { BaileysStoredMessage } from './baileys-stored-message.entity';
 import { BaileysMessageStore } from '../types/baileys.types';
 import { createLogger } from '../../common/services/logger.service';
 import { KeyedMutationQueue } from '../../common/utils/keyed-mutation-queue';
-
-function positiveIntFromEnv(name: string, fallback: number): number {
-  const parsed = Number.parseInt(process.env[name] ?? '', 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
-}
+import { positiveIntFromEnv } from '../../common/utils/env-int';
 
 /**
  * True when a write failed because the parent `sessions` row is absent (a foreign-key violation),
@@ -46,6 +42,9 @@ export class BaileysMessageStoreService implements BaileysMessageStore {
    * for it covers them too.
    */
   private readonly pendingWrites = new Map<string, Promise<void>>();
+  /** Amortizes enforceLimit() checks under sustained write throughput (counts writes since last trim per session). */
+  private static readonly ENFORCE_INTERVAL_WRITES = 100;
+  private readonly writesSinceTrim = new Map<string, number>();
   /** One write chain per stored message, so a put and a later update of the same id land in call order. */
   private readonly writes = new KeyedMutationQueue();
 
@@ -93,6 +92,23 @@ export class BaileysMessageStoreService implements BaileysMessageStore {
         { sessionId, waMessageId: messageId },
         { serializedMessage: JSON.stringify(next, BufferJSON.replacer) },
       );
+    });
+  }
+
+  /**
+   * Delete a stored message while `shouldRemove` accepts the copy held when the delete runs: a copy
+   * written or rewritten since the caller looked is judged as it is now. An id the store does not hold
+   * stays absent. Queued behind any put() or update() of the same id already called.
+   */
+  remove(sessionId: string, messageId: string, shouldRemove: (stored: WAMessage) => boolean): Promise<void> {
+    if (!messageId) {
+      return Promise.resolve();
+    }
+    return this.track(sessionId, messageId, async () => {
+      const stored = await this.readStored(sessionId, messageId);
+      if (stored && shouldRemove(stored)) {
+        await this.repo.delete({ sessionId, waMessageId: messageId });
+      }
     });
   }
 
@@ -146,7 +162,16 @@ export class BaileysMessageStoreService implements BaileysMessageStore {
       }
       throw err; // a genuine persistence failure — let the adapter's catch surface it
     }
-    await this.enforceLimit(sessionId);
+    const limit = positiveIntFromEnv('BAILEYS_MESSAGE_STORE_LIMIT', 5000);
+    const prevWrites = this.writesSinceTrim.get(sessionId);
+    const interval = Math.min(BaileysMessageStoreService.ENFORCE_INTERVAL_WRITES, Math.max(1, Math.floor(limit / 2)));
+    const nextWrites = (prevWrites ?? 0) + 1;
+    if (prevWrites === undefined || nextWrites >= interval) {
+      this.writesSinceTrim.set(sessionId, 0);
+      await this.enforceLimit(sessionId, limit);
+    } else {
+      this.writesSinceTrim.set(sessionId, nextWrites);
+    }
   }
 
   async getMessage(sessionId: string, messageId: string): Promise<WAMessage | null> {
@@ -195,12 +220,15 @@ export class BaileysMessageStoreService implements BaileysMessageStore {
         .filter(([key]) => key.startsWith(prefix))
         .map(([, write]) => write.catch(() => undefined)),
     );
+    this.writesSinceTrim.delete(sessionId);
     await this.repo.delete({ sessionId });
   }
 
   /** Per-session row cap: keep the newest N, delete the rest. Deterministic via (createdAt, id). */
-  private async enforceLimit(sessionId: string): Promise<void> {
-    const limit = positiveIntFromEnv('BAILEYS_MESSAGE_STORE_LIMIT', 5000);
+  private async enforceLimit(
+    sessionId: string,
+    limit = positiveIntFromEnv('BAILEYS_MESSAGE_STORE_LIMIT', 5000),
+  ): Promise<void> {
     const cutoff = await this.repo.find({
       where: { sessionId },
       order: { createdAt: 'DESC', id: 'DESC' },
@@ -216,7 +244,9 @@ export class BaileysMessageStoreService implements BaileysMessageStore {
       .createQueryBuilder()
       .delete()
       .where('sessionId = :sessionId', { sessionId })
-      .andWhere('(createdAt < :createdAt OR (createdAt = :createdAt AND id <= :id))', { createdAt, id })
+      // Row-value form, not `createdAt < c OR (createdAt = c AND id <= i)`: same rows, but the OR keeps
+      // the planner from bounding the range, so it walked every row of the session on each write.
+      .andWhere('(createdAt, id) <= (:createdAt, :id)', { createdAt, id })
       .execute();
   }
 }

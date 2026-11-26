@@ -3,11 +3,6 @@ import * as os from 'os';
 import * as path from 'path';
 import { Readable, Writable } from 'stream';
 
-// StorageService (imported transitively by the infra controllers) pulls in `archiver`
-// v8, which is ESM-only and cannot be parsed by ts-jest. The controller logic
-// under test never touches archiver, so a lightweight stub is sufficient.
-jest.mock('archiver', () => ({ default: jest.fn() }));
-
 // saveConfig writes the generated env via fs.writeFileSync and reads the existing file
 // via fs.existsSync/readFileSync; mock those so tests assert produced content without
 // touching the filesystem. existsSync defaults to false (no prior config).
@@ -21,12 +16,13 @@ jest.mock('fs', () => {
     chmodSync: jest.fn(),
     existsSync: jest.fn().mockReturnValue(false),
     readFileSync: jest.fn().mockReturnValue(''),
+    realpathSync: jest.fn((p: fs.PathLike) => String(p)),
     createReadStream: jest.fn(() => jest.requireActual<typeof import('stream')>('stream').Readable.from([])),
     createWriteStream: jest.fn(actual.createWriteStream),
   };
 });
 
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 import { InfraStorageController } from './infra-storage.controller';
 import { AuditAction } from '../audit/entities/audit-log.entity';
 
@@ -50,24 +46,112 @@ describe('InfraStorageController.importStorage filePath validation', () => {
     (fs.existsSync as jest.Mock).mockImplementation((p: string) => p === '/srv/openwa/data/exports/export.tar.gz');
     (fs.createReadStream as jest.Mock).mockClear();
     const storage = {
-      importFromStream: jest.fn().mockResolvedValue(3),
+      importFromStream: jest.fn().mockResolvedValue({ imported: 3, failed: 0 }),
       getCurrentStorageType: jest.fn(() => 'local'),
     };
     try {
       const result = await buildController(storage).importStorage({ filePath: 'data/exports/export.tar.gz' });
       expect(fs.createReadStream).toHaveBeenCalledWith('/srv/openwa/data/exports/export.tar.gz');
       expect(storage.importFromStream).toHaveBeenCalledTimes(1);
-      expect(result).toEqual({ imported: true, count: 3, storageType: 'local' });
+      expect(result).toEqual({ imported: true, count: 3, failed: 0, storageType: 'local' });
     } finally {
       cwdSpy.mockRestore();
       (fs.existsSync as jest.Mock).mockReturnValue(false);
+    }
+  });
+
+  const realpathMock = (): jest.Mock => fs.realpathSync as unknown as jest.Mock;
+
+  it('rejects a mocked symlink whose realpath escapes the data directory', async () => {
+    const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue('/srv/openwa');
+    (fs.existsSync as jest.Mock).mockImplementation((p: string) => p === '/srv/openwa/data/exports/link.tar.gz');
+    realpathMock().mockImplementation((p: fs.PathLike) =>
+      String(p) === '/srv/openwa/data/exports/link.tar.gz' ? '/etc/passwd' : String(p),
+    );
+    (fs.createReadStream as jest.Mock).mockClear();
+    const storage = { importFromStream: jest.fn(), getCurrentStorageType: jest.fn(() => 'local') };
+    try {
+      await expect(
+        buildController(storage).importStorage({ filePath: 'data/exports/link.tar.gz' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(fs.createReadStream).not.toHaveBeenCalled();
+      expect(storage.importFromStream).not.toHaveBeenCalled();
+    } finally {
+      cwdSpy.mockRestore();
+      (fs.existsSync as jest.Mock).mockReturnValue(false);
+      realpathMock().mockImplementation((p: fs.PathLike) => String(p));
+    }
+  });
+
+  it('maps an ENOENT from realpathSync to BadRequestException', async () => {
+    const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue('/srv/openwa');
+    (fs.existsSync as jest.Mock).mockImplementation((p: string) => p === '/srv/openwa/data/exports/gone.tar.gz');
+    realpathMock().mockImplementation((p: fs.PathLike) => {
+      if (String(p) === '/srv/openwa/data/exports/gone.tar.gz') {
+        throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+      }
+      return String(p);
+    });
+    const storage = { importFromStream: jest.fn(), getCurrentStorageType: jest.fn(() => 'local') };
+    try {
+      await expect(buildController(storage).importStorage({ filePath: 'data/exports/gone.tar.gz' })).rejects.toThrow(
+        new BadRequestException('Import file not found'),
+      );
+      expect(storage.importFromStream).not.toHaveBeenCalled();
+    } finally {
+      cwdSpy.mockRestore();
+      (fs.existsSync as jest.Mock).mockReturnValue(false);
+      realpathMock().mockImplementation((p: fs.PathLike) => String(p));
+    }
+  });
+
+  it('rejects a real on-disk symlink escaping the data directory and opens intra-data symlinks by realpath', async () => {
+    const actualFs = jest.requireActual<typeof import('fs')>('fs');
+    const base = actualFs.mkdtempSync(path.join(os.tmpdir(), 'owa-import-link-'));
+    const cwdDir = path.join(base, 'app');
+    const dataExports = path.join(cwdDir, 'data', 'exports');
+    const outsideFile = path.join(base, 'outside.tar.gz');
+    const insideFile = path.join(cwdDir, 'data', 'inside.tar.gz');
+    actualFs.mkdirSync(dataExports, { recursive: true });
+    actualFs.writeFileSync(outsideFile, 'secret');
+    actualFs.writeFileSync(insideFile, 'archive');
+    actualFs.symlinkSync(outsideFile, path.join(dataExports, 'escape.tar.gz'));
+    actualFs.symlinkSync(insideFile, path.join(dataExports, 'alias.tar.gz'));
+
+    const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue(cwdDir);
+    (fs.existsSync as jest.Mock).mockImplementation((p: fs.PathLike) => actualFs.existsSync(p));
+    realpathMock().mockImplementation((p: fs.PathLike) => actualFs.realpathSync(p));
+    (fs.createReadStream as jest.Mock).mockClear();
+    const storage = {
+      importFromStream: jest.fn().mockResolvedValue({ imported: 1, failed: 0 }),
+      getCurrentStorageType: jest.fn(() => 'local'),
+    };
+    try {
+      await expect(
+        buildController(storage).importStorage({ filePath: 'data/exports/escape.tar.gz' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(fs.createReadStream).not.toHaveBeenCalled();
+      expect(storage.importFromStream).not.toHaveBeenCalled();
+
+      await expect(buildController(storage).importStorage({ filePath: 'data/exports/alias.tar.gz' })).resolves.toEqual({
+        imported: true,
+        count: 1,
+        failed: 0,
+        storageType: 'local',
+      });
+      expect(fs.createReadStream).toHaveBeenCalledWith(actualFs.realpathSync(insideFile));
+    } finally {
+      cwdSpy.mockRestore();
+      (fs.existsSync as jest.Mock).mockReturnValue(false);
+      realpathMock().mockImplementation((p: fs.PathLike) => String(p));
+      actualFs.rmSync(base, { recursive: true, force: true });
     }
   });
 });
 
 describe('InfraStorageController.exportStorage keeps the export import-able and sweeps it', () => {
   function buildController(storage: Partial<{ createExportStream: jest.Mock }>) {
-    return new InfraStorageController(storage as never);
+    return new InfraStorageController({ getCurrentStorageType: () => 'local', ...storage } as never);
   }
 
   // fs.existsSync is globally mocked in this file, so probe the real filesystem via fs.promises.access.
@@ -243,7 +327,7 @@ describe('InfraStorageController storage stream failures surface as request erro
           this.push(Buffer.alloc(1024));
         },
       });
-      const storage = { createExportStream: jest.fn().mockResolvedValue(source) };
+      const storage = { createExportStream: jest.fn().mockResolvedValue(source), getCurrentStorageType: () => 'local' };
       await expect(new InfraStorageController(storage as never).exportStorage()).rejects.toThrow(/disk full/);
       expect(source.destroyed).toBe(true);
     } finally {
@@ -258,14 +342,21 @@ describe('InfraStorageController storage stream failures surface as request erro
     try {
       // pipe() never forwards source errors: without a listener on the source this would be an
       // unhandled 'error' event and kill the process instead of failing the request.
+      // Some bytes land first, so the failure leaves a partial archive behind unless it is removed.
+      let reads = 0;
       const errStream = new Readable({
         read() {
-          this.destroy(new Error('archive boom'));
+          if (reads++ === 0) this.push(Buffer.alloc(1000));
+          else this.destroy(new Error('archive boom'));
         },
       });
-      const storage = { createExportStream: jest.fn().mockResolvedValue(errStream) };
+      const storage = {
+        createExportStream: jest.fn().mockResolvedValue(errStream),
+        getCurrentStorageType: () => 'local',
+      };
       const controller = new InfraStorageController(storage as never);
       await expect(controller.exportStorage()).rejects.toThrow(/archive boom/);
+      expect(fs.readdirSync(path.join(cwd, 'data', 'exports'))).toEqual([]);
     } finally {
       cwdSpy.mockRestore();
       fs.rmSync(cwd, { recursive: true, force: true });
@@ -291,13 +382,92 @@ describe('InfraStorageController audit trail (light-dependency handlers)', () =>
     const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue('/srv/openwa');
     (fs.existsSync as jest.Mock).mockImplementation((p: string) => p === '/srv/openwa/data/exports/x.tar.gz');
     try {
-      const storageService = { importFromStream: jest.fn().mockResolvedValue(5), getCurrentStorageType: () => 'local' };
+      const storageService = {
+        importFromStream: jest.fn().mockResolvedValue({ imported: 5, failed: 0 }),
+        getCurrentStorageType: () => 'local',
+      };
       await build(audit, { storageService }).importStorage({ filePath: 'data/exports/x.tar.gz' });
       const calls = audit.logInfo.mock.calls as Array<
         [AuditAction, { metadata: { count: number; storageType: string } }]
       >;
       expect(calls[0][0]).toBe(AuditAction.INFRA_STORAGE_IMPORTED);
-      expect(calls[0][1].metadata).toEqual({ count: 5, storageType: 'local' });
+      expect(calls[0][1].metadata).toEqual({ count: 5, failed: 0, storageType: 'local' });
+    } finally {
+      cwdSpy.mockRestore();
+      (fs.existsSync as jest.Mock).mockReturnValue(false);
+    }
+  });
+
+  it('importStorage records an import that wrote nothing as a warning, with its failed count', async () => {
+    const audit = { logInfo: jest.fn().mockResolvedValue(null), logWarn: jest.fn().mockResolvedValue(null) };
+    const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue('/srv/openwa');
+    (fs.existsSync as jest.Mock).mockImplementation((p: string) => p === '/srv/openwa/data/exports/x.tar.gz');
+    try {
+      const storageService = {
+        importFromStream: jest.fn().mockResolvedValue({ imported: 0, failed: 4 }),
+        getCurrentStorageType: () => 'local',
+      };
+      await new InfraStorageController(storageService as never, audit as never).importStorage({
+        filePath: 'data/exports/x.tar.gz',
+      });
+      expect(audit.logInfo).not.toHaveBeenCalled();
+      expect(audit.logWarn).toHaveBeenCalledWith(AuditAction.INFRA_STORAGE_IMPORTED, {
+        metadata: { count: 0, failed: 4, storageType: 'local' },
+      });
+    } finally {
+      cwdSpy.mockRestore();
+      (fs.existsSync as jest.Mock).mockReturnValue(false);
+    }
+  });
+
+  it('importStorage records how many entries an aborted import had already written', async () => {
+    const audit = { logInfo: jest.fn().mockResolvedValue(null), logWarn: jest.fn().mockResolvedValue(null) };
+    const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue('/srv/openwa');
+    (fs.existsSync as jest.Mock).mockImplementation((p: string) => p === '/srv/openwa/data/exports/x.tar.gz');
+    try {
+      const abort = Object.assign(new Error('archive exceeds 100000 entries'), { imported: 100000, failed: 2 });
+      const storageService = {
+        importFromStream: jest.fn().mockRejectedValue(abort),
+        getCurrentStorageType: () => 'local',
+      };
+      await expect(
+        new InfraStorageController(storageService as never, audit as never).importStorage({
+          filePath: 'data/exports/x.tar.gz',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(audit.logWarn).toHaveBeenCalledWith(AuditAction.INFRA_STORAGE_IMPORTED, {
+        metadata: {
+          aborted: true,
+          error: 'archive exceeds 100000 entries',
+          storageType: 'local',
+          count: 100000,
+          failed: 2,
+        },
+      });
+    } finally {
+      cwdSpy.mockRestore();
+      (fs.existsSync as jest.Mock).mockReturnValue(false);
+    }
+  });
+
+  it('importStorage records an aborted import as a warning, since the entries before the abort were kept', async () => {
+    const audit = { logInfo: jest.fn().mockResolvedValue(null), logWarn: jest.fn().mockResolvedValue(null) };
+    const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue('/srv/openwa');
+    (fs.existsSync as jest.Mock).mockImplementation((p: string) => p === '/srv/openwa/data/exports/x.tar.gz');
+    try {
+      const storageService = {
+        importFromStream: jest.fn().mockRejectedValue(new Error('archive exceeds 100000 entries')),
+        getCurrentStorageType: () => 'local',
+      };
+      await expect(
+        new InfraStorageController(storageService as never, audit as never).importStorage({
+          filePath: 'data/exports/x.tar.gz',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(audit.logInfo).not.toHaveBeenCalled();
+      expect(audit.logWarn).toHaveBeenCalledWith(AuditAction.INFRA_STORAGE_IMPORTED, {
+        metadata: { aborted: true, error: 'archive exceeds 100000 entries', storageType: 'local' },
+      });
     } finally {
       cwdSpy.mockRestore();
       (fs.existsSync as jest.Mock).mockReturnValue(false);
@@ -310,7 +480,10 @@ describe('InfraStorageController audit trail (light-dependency handlers)', () =>
     const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue(cwd);
     process.env.STORAGE_EXPORT_TTL_MS = '30';
     try {
-      const storageService = { createExportStream: jest.fn().mockResolvedValue(Readable.from([Buffer.from('x')])) };
+      const storageService = {
+        createExportStream: jest.fn().mockResolvedValue(Readable.from([Buffer.from('x')])),
+        getCurrentStorageType: () => 'local',
+      };
       await build(audit, { storageService }).exportStorage();
       const calls = audit.logInfo.mock.calls as Array<[AuditAction, { metadata: { download: string } }]>;
       expect(calls[0][0]).toBe(AuditAction.INFRA_STORAGE_EXPORTED);
@@ -319,6 +492,125 @@ describe('InfraStorageController audit trail (light-dependency handlers)', () =>
       cwdSpy.mockRestore();
       fs.rmSync(cwd, { recursive: true, force: true });
       delete process.env.STORAGE_EXPORT_TTL_MS;
+    }
+  });
+});
+
+describe('InfraStorageController refuses to run a storage migration against the local fallback', () => {
+  function unavailableS3() {
+    return {
+      getCurrentStorageType: jest.fn(() => 's3'),
+      refreshS3Availability: jest.fn().mockResolvedValue(false),
+      getFileCount: jest.fn(),
+      createExportStream: jest.fn(),
+      importFromStream: jest.fn(),
+    };
+  }
+
+  it('answers 503 for the file count, the export and the import when the configured bucket is unusable', async () => {
+    const storage = unavailableS3();
+    const controller = new InfraStorageController(storage as never);
+
+    await expect(controller.getStorageFileCount()).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(controller.exportStorage()).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(controller.importStorage({ filePath: 'data/exports/x.tar.gz' })).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+    expect(storage.refreshS3Availability).toHaveBeenCalledTimes(3);
+    expect(storage.getFileCount).not.toHaveBeenCalled();
+    expect(storage.createExportStream).not.toHaveBeenCalled();
+    expect(storage.importFromStream).not.toHaveBeenCalled();
+  });
+
+  it('proceeds once the re-probe finds the bucket', async () => {
+    const storage = unavailableS3();
+    storage.refreshS3Availability.mockResolvedValue(true);
+    storage.getFileCount.mockResolvedValue({ count: 2, sizeBytes: 0 });
+
+    await expect(new InfraStorageController(storage as never).getStorageFileCount()).resolves.toMatchObject({
+      storageType: 's3',
+      count: 2,
+    });
+  });
+
+  it('never probes S3 for a local backend', async () => {
+    const storage = { ...unavailableS3(), getCurrentStorageType: jest.fn(() => 'local') };
+    storage.getFileCount.mockResolvedValue({ count: 0, sizeBytes: 0 });
+
+    await new InfraStorageController(storage as never).getStorageFileCount();
+
+    expect(storage.refreshS3Availability).not.toHaveBeenCalled();
+  });
+});
+
+describe('InfraStorageController.importStorage reports an import that wrote nothing', () => {
+  async function importWith(result: { imported: number; failed: number }) {
+    const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue('/srv/openwa');
+    (fs.existsSync as jest.Mock).mockImplementation((p: string) => p === '/srv/openwa/data/exports/x.tar.gz');
+    try {
+      const storage = { importFromStream: jest.fn().mockResolvedValue(result), getCurrentStorageType: () => 'local' };
+      return await new InfraStorageController(storage as never).importStorage({ filePath: 'data/exports/x.tar.gz' });
+    } finally {
+      cwdSpy.mockRestore();
+      (fs.existsSync as jest.Mock).mockReturnValue(false);
+    }
+  }
+
+  it('answers imported:false when every entry was refused', async () => {
+    await expect(importWith({ imported: 0, failed: 4 })).resolves.toEqual({
+      imported: false,
+      count: 0,
+      failed: 4,
+      storageType: 'local',
+    });
+  });
+
+  it('keeps imported:true when only some entries were skipped', async () => {
+    await expect(importWith({ imported: 3, failed: 1 })).resolves.toMatchObject({ imported: true, failed: 1 });
+  });
+
+  it('keeps imported:true for an empty archive', async () => {
+    await expect(importWith({ imported: 0, failed: 0 })).resolves.toMatchObject({ imported: true, count: 0 });
+  });
+});
+
+describe('InfraStorageController export setup failure', () => {
+  it('prepares the directory before starting archive work', async () => {
+    const filesystem = jest.requireMock<typeof import('fs')>('fs');
+    const mkdir = jest.spyOn(filesystem, 'mkdirSync').mockImplementation(() => {
+      throw new Error('directory unavailable');
+    });
+    const source = Readable.from(['archive']);
+    const create = jest.fn().mockResolvedValue(source);
+    (fs.existsSync as jest.Mock).mockReturnValueOnce(false);
+    const controller = new InfraStorageController({
+      getCurrentStorageType: () => 'local',
+      createExportStream: create,
+    } as never);
+    try {
+      await expect(controller.exportStorage()).rejects.toThrow('directory unavailable');
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      mkdir.mockRestore();
+      source.destroy();
+    }
+  });
+
+  it('closes the archive if constructing the destination throws', async () => {
+    const source = Readable.from(['archive']);
+    (fs.existsSync as jest.Mock).mockReturnValueOnce(true);
+    (fs.createWriteStream as jest.Mock).mockImplementationOnce(() => {
+      throw new Error('destination unavailable');
+    });
+    const controller = new InfraStorageController({
+      getCurrentStorageType: () => 'local',
+      createExportStream: jest.fn().mockResolvedValue(source),
+    } as never);
+    try {
+      await expect(controller.exportStorage()).rejects.toThrow('destination unavailable');
+      expect(source.destroyed).toBe(true);
+    } finally {
+      source.destroy();
     }
   });
 });

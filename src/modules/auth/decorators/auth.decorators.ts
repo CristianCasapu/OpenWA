@@ -9,6 +9,7 @@ export const SESSION_SCOPED_KEY = 'sessionScoped';
 export const UNSCOPED_KEY = 'requireUnscopedKey';
 export const CHAT_SCOPED_KEY = 'chatScoped';
 export const CHAT_QUOTED_ALLOWED_KEY = 'chatQuotedAllowed';
+export const HEADER_AUTH_ONLY_KEY = 'headerAuthOnly';
 
 /**
  * Mark a route as requiring a specific role
@@ -52,8 +53,9 @@ export type ChatScopeKind = 'fenced' | 'filtered' | 'agnostic';
  *
  * - `'fenced'` — names a chat the ApiKeyGuard inspects: a `:chatId` / `:groupId` / `:contactId`
  *   path param, or a REQUIRED guard-read body field (`chatId` / `fromChatId` / `toChatId` /
- *   `messages[]`). An optional `?chatId=` does not qualify — the guard would have nothing to check
- *   when it is omitted.
+ *   `messages[]`). An optional `?chatId=` qualifies only when the handler also calls
+ *   `this.chatScope.requireChat(apiKey, chatId)`, which refuses a restricted key that omits it or
+ *   sends it blank; on its own the guard would have nothing to check.
  * - `'filtered'` — lists chats instead of naming one, and filters the result through
  *   ChatScopeService.
  * - `'agnostic'` — names no chat and cannot reach one, so the mark itself is the assertion. This is
@@ -73,6 +75,11 @@ export const ChatScoped = (kind: ChatScopeKind) => SetMetadata(CHAT_SCOPED_KEY, 
  * reference the guard cannot see.
  */
 export const ChatQuotedAllowed = () => SetMetadata(CHAT_QUOTED_ALLOWED_KEY, true);
+
+/**
+ * Mark a route as requiring API-key header authentication (never browser session cookies).
+ */
+export const HeaderAuthOnly = () => SetMetadata(HEADER_AUTH_ONLY_KEY, true);
 
 /**
  * Get the current API key from request

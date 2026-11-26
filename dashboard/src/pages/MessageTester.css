@@ -23,6 +23,9 @@
 
 .message-tester .compose-panel,
 .message-tester .response-panel {
+  /* A grid item will not shrink below its content: a long group name or an unbroken token in an error would widen
+     the whole form past a phone screen, where the page clips what falls outside. */
+  min-width: 0;
   background: var(--bg-white);
   border-radius: 12px;
   padding: 1.5rem;
@@ -57,9 +60,9 @@
   width: 100%;
   padding: 0.75rem 1rem;
   font-size: 0.9375rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius);
-  background: var(--bg-white);
+  background-color: var(--bg-white);
   transition: border-color 0.2s;
 }
 
@@ -67,12 +70,21 @@
 .message-tester .form-group select:focus,
 .message-tester .form-group textarea:focus {
   outline: none;
-  border-color: var(--primary);
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
+}
+
+/* A select keeps the glow of the global select:focus, which the box-shadow above replaces. */
+.message-tester .form-group select:focus {
+  box-shadow:
+    0 0 0 1px var(--focus-ring),
+    0 0 0 3px rgba(37, 211, 102, 0.1);
 }
 
 .message-tester .form-group textarea {
   resize: vertical;
   min-height: 100px;
+  unicode-bidi: plaintext;
 }
 
 .message-tester .form-group .hint {
@@ -102,12 +114,12 @@
 }
 
 .message-tester .toggle-group button:first-child {
-  border-right: 1px solid var(--border);
+  border-inline-end: 1px solid var(--border);
 }
 
 .message-tester .toggle-group button.active {
   background: var(--primary);
-  color: white;
+  color: #0f172a;
 }
 
 .message-tester .send-btn {
@@ -119,7 +131,7 @@
   padding: 0.875rem 1.5rem;
   font-size: 1rem;
   font-weight: 600;
-  color: white;
+  color: #0f172a;
   background: var(--primary);
   border: none;
   border-radius: var(--radius);
@@ -164,6 +176,8 @@
 .message-tester .detail-row {
   display: flex;
   justify-content: space-between;
+  /* A value that wraps (a long error text) must not run into its label. */
+  gap: 1rem;
   padding: 0.625rem 0;
   border-bottom: 1px solid var(--border);
 }
@@ -178,6 +192,8 @@
 }
 
 .message-tester .detail-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 0.875rem;
   color: var(--text-primary);
   font-weight: 500;
@@ -199,7 +215,7 @@
   margin: 0;
   color: #e2e8f0;
   font-size: 0.8125rem;
-  font-family: 'JetBrains Mono', monospace;
+  font-family: 'JetBrains Mono Variable', 'JetBrains Mono', monospace;
   white-space: pre-wrap;
 }
 
@@ -389,6 +405,12 @@
   margin: 0;
 }
 
+/* A native checkbox shows no border and draws its outline ring on keyboard focus, so the ring the text fields take
+   is not drawn around it. */
+.message-tester .form-group input[type='checkbox']:focus {
+  box-shadow: none;
+}
+
 .message-tester .group-picker {
   display: flex;
   flex-direction: column;
@@ -445,6 +467,7 @@
 }
 
 .message-tester .group-picker-option span {
+  unicode-bidi: plaintext;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -471,15 +494,11 @@
   color: var(--text-secondary);
 }
 
-.message-tester .detail-row.group-failures {
-  gap: 1rem;
-}
-
 .message-tester .detail-row.group-failures ul {
   margin: 0;
   padding: 0;
   list-style: none;
-  color: var(--error);
+  color: var(--error-text);
   text-align: end;
 }
 
@@ -511,7 +530,7 @@
 .message-tester .batch-badge.pending,
 .message-tester .batch-badge.processing {
   background: rgba(59, 130, 246, 0.12);
-  color: #3b82f6;
+  color: var(--info);
 }
 
 .message-tester .batch-badge.completed {
@@ -628,4 +647,16 @@
   padding: 0;
   margin: 0;
   min-width: 0;
+}
+
+/* Forced colours drop fills: a toggle that is on draws a heavy frame and the send button a frame. */
+@media (forced-colors: active) {
+  .message-tester .toggle-group button.active,
+  .message-tester .toggle-group.toggle-group-wrap button.active {
+    border: 3px solid CanvasText;
+  }
+
+  .message-tester .send-btn {
+    border: 1px solid ButtonText;
+  }
 }

@@ -7,6 +7,8 @@
 import '../test-helpers/register-hooks.ts';
 import { test, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AuditLog } from '../services/api';
@@ -59,6 +61,14 @@ let exportTotal: number | null = null;
 let exportThrottledFrom: number | null = null;
 // When set, the export walks a 300-row table that gains a newest row after its first page is read.
 let exportGrowsMidWalk = false;
+// When set, the export's page walk sees exactly these rows.
+let exportRows: AuditLog[] | null = null;
+// When set, the on-screen list reports this many rows in total, so the page has a pager.
+let listTotal: number | null = null;
+// When set, a request for the first on-screen page waits for it before answering.
+let firstPageGate: Promise<void> | null = null;
+// When set, the on-screen list read fails with this status.
+let listFailure: number | null = null;
 
 /** Row `i` of a table walked newest first; every row has its own id, as the gateway's rows do. */
 function exportRow(i: number): AuditLog {
@@ -86,7 +96,18 @@ function installFetchStub(): void {
       const shifted = [exportRow(-1), ...[...Array(300).keys()].map(exportRow)];
       return Promise.resolve(jsonResponse({ data: shifted.slice(offset), total: 301 }));
     }
-    return Promise.resolve(jsonResponse({ data: LOGS, total: LOGS.length }));
+    if (exportRows && url.includes('limit=200')) {
+      return Promise.resolve(jsonResponse({ data: exportRows, total: exportRows.length }));
+    }
+    if (listFailure && !url.includes('limit=200')) {
+      return Promise.resolve(new Response(JSON.stringify({ message: 'Bad Gateway' }), { status: listFailure }));
+    }
+    // No row of this fixture is a warning, so the server-side severity filter for it matches nothing.
+    if (new URL(url, 'http://localhost').searchParams.get('severity') === 'warn') {
+      return Promise.resolve(jsonResponse({ data: [], total: 0 }));
+    }
+    const reply = jsonResponse({ data: LOGS, total: listTotal ?? LOGS.length });
+    return firstPageGate && offset === 0 ? firstPageGate.then(() => reply) : Promise.resolve(reply);
   }) as typeof fetch;
 }
 
@@ -126,8 +147,8 @@ before(async () => {
 
 afterEach(() => rtl.cleanup());
 
-function renderLogs(): HTMLElement {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderLogs(gcTime?: number): HTMLElement {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime } } });
   return rtl.render(
     createElement(QueryClientProvider, { client }, createElement(ToastProvider, null, createElement(Logs))),
   ).container;
@@ -197,7 +218,11 @@ test('an export stopped by the throttle says to wait, not to narrow the filter',
     fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
     // The walk retries the refused page after one second and after two more before it stops.
     await screen.findByText(/newest 400 entries because the gateway is rate-limiting/, {}, { timeout: 10_000 });
-    assert.equal(screen.queryByText(/Narrow the severity filter/), null, 'the throttle was reported as the row cap');
+    assert.equal(
+      screen.queryByText(/Narrow the severity filter/) === null,
+      true,
+      'the throttle was reported as the row cap',
+    );
     assert.equal(downloads.length, 1, 'the rows fetched before the throttle are still downloaded');
   } finally {
     exportTotal = null;
@@ -231,7 +256,11 @@ test('a truncated export whose search matches nothing names the entries it scann
     fireEvent.change(screen.getByPlaceholderText('Search logs...'), { target: { value: 'no-such-action' } });
     fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
     await screen.findByText(/None of the newest 10,000 entries scanned match the search/, {}, { timeout: 10_000 });
-    assert.equal(screen.queryByText(/The export covers only/), null, 'the warning reads as if a file was produced');
+    assert.equal(
+      screen.queryByText(/The export covers only/) === null,
+      true,
+      'the warning reads as if a file was produced',
+    );
     assert.equal(downloads.length, 0, 'an empty export was downloaded');
   } finally {
     exportTotal = null;
@@ -254,5 +283,204 @@ test('a row written while the export walks the pages is not exported twice', asy
   } finally {
     exportGrowsMidWalk = false;
     restore();
+  }
+});
+
+// Rows carry request paths and error messages a client chose, and a spreadsheet runs a cell that starts with = + - or @.
+test('an exported cell that starts like a formula is neutralized', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  const { downloads, restore } = recordDownloads();
+  exportRows = [
+    { ...LOG_FAILED_SEND, id: 'row-formula', path: '=HYPERLINK("https://example.test","x")', errorMessage: '+cmd' },
+  ];
+  try {
+    renderLogs();
+    await screen.findByText('infra.restart');
+    fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await waitFor(() => assert.equal(downloads.length, 1));
+    const csv = await downloads[0].text();
+    assert.ok(csv.includes(`"'=HYPERLINK(""https://example.test"",""x"")"`), csv);
+    assert.ok(csv.endsWith(",'+cmd"), csv);
+  } finally {
+    exportRows = null;
+    restore();
+  }
+});
+
+// The session, the key and the address are cut with an ellipsis where their cell is narrow, so each carries its whole
+// value in a title; a row without that value has nothing to show.
+test('a cell that the table may cut carries its whole value in a title', async () => {
+  const named: AuditLog = {
+    ...LOG_FAILED_SEND,
+    id: 'row-named',
+    action: 'key.rotate',
+    apiKeyName: 'reporting-integration-production-key',
+    ipAddress: '2001:0db8:85a3:0000:0000:8a2e:0370:7334',
+  };
+  LOGS.push(named);
+  try {
+    const container = renderLogs();
+    await rtl.screen.findByText('key.rotate');
+    const titles = (row: Element) =>
+      ['.session', '.api-key', '.ip'].map(cell => row.querySelector(cell)?.getAttribute('title') ?? null);
+    const rows = Array.from(container.querySelectorAll('.logs-table .table-row:not(.header)'));
+    assert.deepEqual(titles(rows[0]), [null, null, null]);
+    assert.deepEqual(titles(rows[2]), ['billing-bot', named.apiKeyName, named.ipAddress]);
+  } finally {
+    LOGS.pop();
+  }
+});
+
+test('the table grid declares one column track per rendered cell', async () => {
+  const container = renderLogs();
+  await rtl.screen.findByText('infra.restart');
+  const css = readFileSync(fileURLToPath(new URL('./Logs.css', import.meta.url)), 'utf8');
+  const template = css.match(/\.logs-table \.table-row \{[^}]*grid-template-columns:\s*([^;]+);/)?.[1];
+  assert.ok(template, 'the row grid template was not found');
+  // A minmax() track holds a space of its own, so the tracks are counted outside the parentheses.
+  const tracks = template
+    .replace(/\([^)]*\)/g, '')
+    .trim()
+    .split(/\s+/);
+  for (const row of container.querySelectorAll('.logs-table .table-row')) {
+    assert.equal(tracks.length, row.children.length, template);
+  }
+});
+
+test('typing a search on a later page keeps the search box mounted while page one loads', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  listTotal = 60;
+  let release!: () => void;
+  try {
+    // A zero gcTime drops page one from the cache as soon as page two replaces it, as the default
+    // five minutes does for an operator who stays on a later page.
+    renderLogs(0);
+    await screen.findByText('infra.restart');
+    fireEvent.click(screen.getByRole('button', { name: '2' }));
+    await waitFor(() => assert.equal(screen.getByRole('button', { name: '2' }).className, 'active'));
+    await screen.findByText('infra.restart');
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    firstPageGate = new Promise(resolve => (release = resolve));
+    const search = screen.getByPlaceholderText('Search logs...');
+    fireEvent.change(search, { target: { value: 'sess' } });
+    assert.ok(search.isConnected, 'the search box was replaced by the page spinner mid-typing');
+    release();
+    await screen.findByText('session.stop');
+  } finally {
+    listTotal = null;
+    firstPageGate = null;
+  }
+});
+
+// The pager's numbers are plain buttons, and the page shown is told only by a class: a screen reader hears 1, 2 and 3 with
+// no hint of which one is current.
+test('the pager marks the current page for assistive technology', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  listTotal = 60;
+  try {
+    renderLogs();
+    await screen.findByText('infra.restart');
+    const current = (): Array<string | null> =>
+      ['1', '2', '3'].map(name => screen.getByRole('button', { name }).getAttribute('aria-current'));
+    assert.deepEqual(current(), ['page', null, null]);
+    fireEvent.click(screen.getByRole('button', { name: '3' }));
+    await waitFor(() => assert.deepEqual(current(), [null, null, 'page']));
+    await screen.findByText('infra.restart');
+  } finally {
+    listTotal = null;
+  }
+});
+
+test('a severity filter that matches nothing says no logs exist, not that this page has none', async () => {
+  const { screen, fireEvent } = rtl;
+  renderLogs();
+  await screen.findByText('infra.restart');
+  fireEvent.click(screen.getByRole('button', { name: 'Severity, All Severities' }));
+  fireEvent.click(screen.getByRole('option', { name: 'Warning' }));
+  await screen.findByText('No logs match these filters. Adjust the severity filter to widen the search.');
+  assert.ok(screen.getByRole('heading', { name: 'No logs found' }));
+});
+
+// The gateway writes audit rows as info or warn only, failures included, so an Error filter could only ever show an
+// empty table, and an admin looking for failures would read it as nothing having failed.
+test('the severity filter offers only the severities the gateway writes', async () => {
+  const { screen, fireEvent } = rtl;
+  renderLogs();
+  await screen.findByText('infra.restart');
+  fireEvent.click(screen.getByRole('button', { name: 'Severity, All Severities' }));
+  const offered = screen.getAllByRole('option').map(option => option.textContent);
+  assert.deepEqual(offered, ['All Severities', 'Info', 'Warning']);
+});
+
+test('the severity badge shows the translated severity', async () => {
+  const container = renderLogs();
+  await rtl.screen.findByText('infra.restart');
+  const badges = [...container.querySelectorAll('.severity-badge')].map(badge => badge.textContent);
+  assert.deepEqual(badges, ['Info', 'Error']);
+});
+
+// A row's message is the only place some actions name what happened, such as the number and ids of a
+// phone_second_lid_reported row, so it is shown with the action rather than only searched and exported.
+test('a row shows its message under its action, and a row without one shows none', async () => {
+  const container = renderLogs();
+  const message = await rtl.screen.findByText('SESSION_STOP_INCOMPLETE');
+  assert.equal(message.closest('.action')?.firstChild?.textContent, 'session.stop');
+  const nullRow = [...container.querySelectorAll('.logs-table .action')].find(cell =>
+    cell.textContent?.startsWith('infra.restart'),
+  );
+  assert.equal(nullRow?.textContent, 'infra.restart');
+});
+
+test('the search matches errorMessage as well as action, whatever the case', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  renderLogs();
+  await screen.findByText('infra.restart');
+  // Only LOG_FAILED_SEND's errorMessage ('SESSION_STOP_INCOMPLETE') holds this, and only case-insensitively.
+  fireEvent.change(screen.getByPlaceholderText('Search logs...'), { target: { value: 'Stop_Incomplete' } });
+  await waitFor(() => assert.ok(!screen.queryByText('infra.restart'), 'the search did not filter'));
+  assert.ok(screen.queryByText('session.stop'), 'the errorMessage match was hidden');
+});
+
+test('a search of only spaces filters nothing, on screen or in the export', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  const { downloads, restore } = recordDownloads();
+  try {
+    renderLogs();
+    await screen.findByText('infra.restart');
+    fireEvent.change(screen.getByPlaceholderText('Search logs...'), { target: { value: ' ' } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(screen.queryByText('infra.restart'), 'a blank search hid the rows');
+    assert.ok(screen.queryByText('session.stop'), 'a blank search hid the rows');
+    fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await waitFor(() => assert.equal(downloads.length, 1));
+    assert.equal((await downloads[0].text()).split('\n').length, 1 + LOGS.length, 'a blank search narrowed the export');
+  } finally {
+    restore();
+  }
+});
+
+test('a search padded with spaces still matches', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  renderLogs();
+  await screen.findByText('infra.restart');
+  fireEvent.change(screen.getByPlaceholderText('Search logs...'), { target: { value: ' session ' } });
+  await waitFor(() => assert.ok(!screen.queryByText('infra.restart'), 'the search did not filter'));
+  assert.ok(screen.queryByText('session.stop'), 'the padded query matched nothing');
+});
+
+test('a failed read does not say that no logs exist', async () => {
+  const { screen } = rtl;
+  listFailure = 502;
+  try {
+    renderLogs();
+    await screen.findByRole('alert');
+    assert.ok(!screen.queryByText('No logs found'), 'a read that failed was reported as an empty history');
+    assert.ok(
+      !screen.queryByText(/Audit logs will appear here/),
+      'a read that failed was reported as an empty history',
+    );
+  } finally {
+    listFailure = null;
   }
 });

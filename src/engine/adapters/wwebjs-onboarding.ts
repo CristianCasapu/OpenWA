@@ -19,11 +19,17 @@ export const ONBOARDING_DEFAULT_CONTINUE_LABEL = 'Continue';
  * would reject a localised modal anyway, so requiring both would make the setting useless. That is a
  * deliberate, operator-opted-in loosening, bounded by requiring the button to sit inside a visible
  * dialog; see {@link probeOnboardingModal}.
+ *
+ * Copy a label exactly as the unrecognised-dialog warning prints it: both sides compare with control
+ * characters and whitespace runs collapsed to one space. The warning cuts a label at 40 characters,
+ * so a longer one does not match as printed; a real confirm label is far shorter.
  */
 export function resolveOnboardingContinueLabels(): string[] {
   const extra = (process.env.WWEBJS_ONBOARDING_CONTINUE_LABELS ?? '')
     .split(',')
-    .map(label => label.trim())
+    // Whitespace runs read as one space, the same as the probe and the printed label, so a label
+    // pasted from a log with a doubled space or an NBSP still matches.
+    .map(label => label.replace(/\s+/g, ' ').trim())
     .filter(Boolean);
   return [ONBOARDING_DEFAULT_CONTINUE_LABEL, ...extra];
 }
@@ -59,9 +65,11 @@ export function probeOnboardingModal(options?: { labels?: string[]; headingOptio
   modalPresent: boolean;
   dismissed: boolean;
 } {
+  // Rendered size only: display: none leaves no box, while offsetParent is also null for a position: fixed element,
+  // which is how modal layers are commonly drawn.
   const isVisible = (el: Element): boolean => {
     const rect = (el as HTMLElement).getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && (el as HTMLElement).offsetParent !== null;
+    return rect.width > 0 && rect.height > 0;
   };
   const labels = options?.labels?.length ? options.labels : ['Continue'];
   const headingOptional = new Set(options?.headingOptionalFor ?? []);
@@ -69,7 +77,16 @@ export function probeOnboardingModal(options?: { labels?: string[]; headingOptio
   // older builds. Matching only the ASCII form means never recognising the real modal.
   const heading = /what[’']?s new/i;
   const candidates = Array.from(document.querySelectorAll('button, [role="button"]'))
-    .map(el => ({ el, label: (el.textContent || '').trim() }))
+    // Normalised exactly like collectDialogDiagnostics prints a label, so a label copied from the
+    // warning matches a button whose text spans elements or lines. Inline: this runs in the page.
+    .map(el => ({
+      el,
+      label: (el.textContent || '')
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\x00-\x1F\x7F]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    }))
     .filter(c => isVisible(c.el) && labels.includes(c.label));
   // An operator label carries no heading check, so it has to sit inside a dialog at least: matched
   // page-wide, the same word on any other button would be clicked, and every click counts toward the
@@ -132,9 +149,11 @@ export function collectDialogDiagnostics(): Array<{ heading: string | null; butt
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, max);
+  // Rendered size only: display: none leaves no box, while offsetParent is also null for a position: fixed element,
+  // which is how modal layers are commonly drawn.
   const isVisible = (el: Element): boolean => {
     const rect = (el as HTMLElement).getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && (el as HTMLElement).offsetParent !== null;
+    return rect.width > 0 && rect.height > 0;
   };
   // Association walks UP from the candidate, bounded, so a heading or button anywhere on the page
   // is never attributed to a dialog it merely shares a distant ancestor with.
@@ -175,10 +194,11 @@ const ONBOARDING_MODAL_INTERVAL_MS = 5_000;
 const ONBOARDING_MODAL_MAX_LIFETIME_MS = 5 * 60_000;
 const ONBOARDING_MODAL_PROBE_TIMEOUT_MS = 5_000;
 // Clicking Continue dismisses the modal, so one click is the normal case and the next tick finds
-// nothing. Repeated clicks mean the click is not landing — the only evidence that actually justifies
-// asking a human to intervene. Five, not three: a multi-step "What's new" flow is clicked through
-// one screen per tick, and three screens inside one watcher run must not read as a stuck modal.
-// Five failed clicks still trips in ~25s — far inside the lifetime cap and the ~5m unlink deadline.
+// nothing. A modal that is still there after repeated clicks means the click is not landing: the only
+// evidence that actually justifies asking a human to intervene. Five, not three: a multi-step "What's
+// new" flow is clicked through one screen per tick, and three screens inside one watcher run must not
+// read as a stuck modal. The click that follows five clicks which left the modal in place trips it, in
+// ~30s: far inside the lifetime cap and the ~5m unlink deadline.
 const ONBOARDING_MODAL_MAX_DISMISS_CLICKS = 5;
 
 /**
@@ -209,9 +229,13 @@ export class WwebjsOnboardingWatcher {
   private onboardingWatcherTimer: ReturnType<typeof setTimeout> | null = null;
   private onboardingWatcherStartedAt = 0;
   private onboardingWatcherStarted = false;
-  // How many times we have clicked the modal's Continue button. Not reset by clear(): it counts for
-  // the engine's lifetime, which is what makes "the click is not landing" detectable.
+  // How many times we have clicked the modal's Continue button over the engine's lifetime, for the logs.
   private onboardingDismissClicks = 0;
+  // The clicks since a probe last found the modal gone. A click that dismisses the modal is followed by a probe that
+  // finds nothing, so this only grows while a modal is still there after each click: a stuck one, or one more screen of
+  // a flow. A flow of more screens than the limit therefore trips it, which a person must still click through. Not
+  // reset by clear().
+  private onboardingClickRun = 0;
   // Dialog signatures the watcher already warned about (#1072 follow-up). A signature is the
   // serialized diagnostics of what is on screen, so the warn fires once per DISTINCT unrecognised
   // dialog instead of once per 5s tick. Dies with the engine, exactly like the watcher itself.
@@ -346,24 +370,28 @@ export class WwebjsOnboardingWatcher {
         }
       }
 
+      // The modal is gone: whatever was clicked before did land.
+      if (result?.dismissed === false) this.onboardingClickRun = 0;
       if (!result?.dismissed) return;
 
       // We clicked. A modal that is really dismissed is gone by the next tick, so a click here is
-      // normally a one-off. Repeated clicks mean the click is not taking effect (an overlay is
-      // swallowing it, or WhatsApp keeps re-showing the modal) — that, and only that, is evidence a
-      // human has to acknowledge it on the phone before the companion is unlinked.
+      // normally a one-off. A modal that is still there after repeated clicks means the click is not
+      // taking effect (an overlay is swallowing it, or WhatsApp keeps re-showing the modal): that, and
+      // only that, is evidence a human has to acknowledge it on the phone before the companion is unlinked.
+      const survived = this.onboardingClickRun;
+      this.onboardingClickRun += 1;
       this.onboardingDismissClicks += 1;
       this.host.logger.log('Dismissed the WhatsApp Web onboarding modal', {
         sessionId: this.host.config.sessionId,
         attempt: this.onboardingDismissClicks,
         action: 'onboarding_modal_dismissed',
       });
-      if (this.onboardingDismissClicks >= ONBOARDING_MODAL_MAX_DISMISS_CLICKS) {
+      if (survived >= ONBOARDING_MODAL_MAX_DISMISS_CLICKS) {
         this.reportActionRequired(
-          `WhatsApp is still showing its onboarding modal after ${this.onboardingDismissClicks} ` +
+          `WhatsApp is still showing its onboarding modal after ${survived} ` +
             "attempts to dismiss it. Open WhatsApp Web on the account holder's own browser and click " +
             'through the "What\'s new" screen, or the companion device will be unlinked. Then restart ' +
-            'the session (stop, then start) — acknowledging the modal does not return it to ready on its own.',
+            'the session (stop, then start). Acknowledging the modal does not return it to ready on its own.',
         );
       }
     } catch {

@@ -10,9 +10,12 @@
  * reducers actually touch are constrained.
  */
 
+import { contactSnippet } from './vcard.ts';
+
 export interface ChatListEntry {
   id: string;
   lastMessage?: string;
+  lastMessageType?: string;
   timestamp?: number;
   unreadCount?: number;
 }
@@ -42,13 +45,17 @@ export interface ChatListUpdate<T> {
  * Fold an arriving message into the sidebar: move its chat to the top, refresh the snippet and
  * timestamp, and bump the unread badge when the chat is not the one on screen.
  *
- * `locationLabel` is passed in because the snippet for a location message must not be its body — that
- * is a multi-kilobyte base64 map thumbnail — and the label itself is localised at the callsite.
+ * `locationLabel` / `contactLabel` are passed in because those snippets must not be the raw body —
+ * a location's body is a multi-kilobyte base64 map thumbnail, and a contact's body is the vCard text
+ * the API stores — and the labels themselves are localised at the callsite.
+ *
+ * A contact's snippet is its name and phone, as the row reads after a reload; the label stands in when
+ * the card holds neither.
  */
 export function applyIncomingToChatList<T extends ChatListEntry>(
   chats: T[],
   msg: IncomingMessageLike,
-  opts: { activeChatId?: string; locationLabel: string },
+  opts: { activeChatId?: string; locationLabel: string; contactLabel: string },
 ): ChatListUpdate<T> {
   const index = chats.findIndex(c => c.id === msg.chatId);
   if (index === -1) {
@@ -62,10 +69,17 @@ export function applyIncomingToChatList<T extends ChatListEntry>(
 
   const updated = [...chats];
   const target = { ...updated[index] };
-  target.lastMessage = msg.type === 'location' ? opts.locationLabel : msg.body;
+  target.lastMessage =
+    msg.type === 'location'
+      ? opts.locationLabel
+      : msg.type === 'contact'
+        ? contactSnippet(msg.body, opts.contactLabel)
+        : msg.body;
+  target.lastMessageType = msg.type;
   target.timestamp = msg.timestamp;
   if (!msg.fromMe && opts.activeChatId !== target.id) {
-    target.unreadCount = (target.unreadCount || 0) + 1;
+    // A chat marked unread carries -1; the first message into it counts as 1, not 0.
+    target.unreadCount = Math.max(target.unreadCount ?? 0, 0) + 1;
   }
   updated.splice(index, 1);
   updated.unshift(target);
@@ -85,7 +99,7 @@ export function promoteChatWithSnippet<T extends ChatListEntry>(
   const index = chats.findIndex(c => c.id === chatId);
   if (index === -1) return chats;
   const updated = [...chats];
-  const target = { ...updated[index], lastMessage: snippet, timestamp };
+  const target = { ...updated[index], lastMessage: snippet, lastMessageType: undefined, timestamp };
   updated.splice(index, 1);
   updated.unshift(target);
   return updated;

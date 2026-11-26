@@ -1,5 +1,292 @@
-import { DeliveryStatus, IncomingMessage, MessageType } from '../interfaces/whatsapp-engine.interface';
-import { chatKind } from '../identity/wa-id';
+import type * as BaileysLib from '@whiskeysockets/baileys';
+import type { Chat, proto, WAMessage } from '@whiskeysockets/baileys';
+import {
+  DeliveryStatus,
+  EventResponseKind,
+  IncomingMessage,
+  MessageType,
+} from '../interfaces/whatsapp-engine.interface';
+import { chatKind, parseWaId, toNeutralJid } from '../identity/wa-id';
+import { boundPollOptions, boundPollText } from './message-mapper';
+
+/**
+ * Content types that change or annotate another message and carry nothing of their own: a poll vote,
+ * an in-chat pin, a keep-in-chat toggle, an album header (its photos arrive as their own messages), an
+ * encrypted reaction, an event RSVP, an encrypted edit and an encrypted comment. Mapped, they would
+ * surface as a bodyless `unknown` message, so the live and history paths drop them instead. The live
+ * path first reads an encrypted edit or reaction it holds the secret for (baileys-secret-payload.ts),
+ * and drops only what it cannot read.
+ */
+export const BAILEYS_NON_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  'pollUpdateMessage',
+  'pinInChatMessage',
+  'keepInChatMessage',
+  'albumMessage',
+  'encReactionMessage',
+  'encEventResponseMessage',
+  'secretEncryptedMessage',
+  'encCommentMessage',
+]);
+
+const FAST_RATCHET_DISTRIBUTION = 'fastRatchetKeySenderKeyDistributionMessage';
+
+/**
+ * Top-level Message keys that carry no user content: sender-key distributions (Signal traffic every group participant
+ * emits on its first write or a key rotation) and history-sync notices. `messageContextInfo` rides along on real
+ * content too, so on its own it is not enough to call a message noise (see {@link isNoiseOnly}).
+ */
+export const PROTOCOL_NOISE_KEYS: ReadonlySet<string> = new Set([
+  'senderKeyDistributionMessage',
+  FAST_RATCHET_DISTRIBUTION,
+  'messageContextInfo',
+  'messageHistoryNotice',
+  'messageHistoryBundle',
+]);
+
+/** The helpers of the loaded library that name the content a message carries. */
+export type ContentTypeLib = Pick<typeof BaileysLib, 'normalizeMessageContent' | 'getContentType'>;
+/** What {@link countedMessageKind} asks of the library: its own tests of a real message and of the chat it files one under. */
+export type CountedMessageLib = ContentTypeLib &
+  Pick<typeof BaileysLib, 'isRealMessage' | 'getChatId' | 'jidNormalizedUser'>;
+
+/**
+ * Whether a normalized message is made of protocol noise alone, which nothing announces. `messageContextInfo` is also
+ * carried by real content and by a type newer than the bundled proto, so a message of that key alone is not noise,
+ * unless `ciphertextStub` says part of its stanza failed to decrypt: what survived of that is dropped whatever it holds,
+ * so that a redelivery carrying the real body is not skipped as a duplicate.
+ */
+export function isNoiseOnly(content: object | null | undefined, ciphertextStub = false): boolean {
+  const keys = Object.keys(content ?? {});
+  return (
+    keys.every(key => PROTOCOL_NOISE_KEYS.has(key)) &&
+    (ciphertextStub || keys.some(key => key !== 'messageContextInfo'))
+  );
+}
+
+/**
+ * The key of the content a normalized message carries, as Baileys' `getContentType` names it, except that the noise keys
+ * are passed over. Baileys passes over the plain sender-key distribution by name, but the fast-ratchet one contains
+ * `Message` too, and Baileys merges the decrypted parts of a stanza in the order the stanza lists them: a real message
+ * whose parts merged with it first would be typed by it, announced as `unknown` and judged by the wrong key.
+ */
+export function contentTypeOf(
+  content: proto.IMessage | null | undefined,
+  getContentType: ContentTypeLib['getContentType'],
+): string | undefined {
+  const type = getContentType(content ?? undefined);
+  if (type === undefined || !PROTOCOL_NOISE_KEYS.has(type)) return type;
+  const rest = Object.entries(content ?? {}).filter(([key]) => !PROTOCOL_NOISE_KEYS.has(key));
+  return getContentType(Object.fromEntries(rest));
+}
+
+/**
+ * The message without a fast-ratchet sender-key distribution merged into it, or the message itself when it holds none.
+ * Baileys applies a distribution while it decrypts the stanza and never reads this key again, but its own readers of a
+ * message (the media download, the quote of a reply) type it by the first key that contains `Message`, which a
+ * distribution merged in before the content is, as {@link contentTypeOf} passes over it for the adapter's own readers.
+ * Only this key goes: `messageContextInfo` carries the secret that later edits, reactions and votes are read with, and
+ * the plain distribution is passed over by Baileys already. A copy, so the message Baileys holds is left as it is.
+ */
+export function withoutFastRatchetDistribution<T extends { message?: proto.IMessage | null } | null | undefined>(
+  msg: T,
+): T {
+  const content = msg?.message;
+  if (!msg || !content || !Object.hasOwn(content, FAST_RATCHET_DISTRIBUTION)) return msg;
+  const rest = Object.entries(content).filter(([key]) => key !== FAST_RATCHET_DISTRIBUTION);
+  return { ...msg, message: Object.fromEntries(rest) };
+}
+
+/**
+ * Whether a normalized message is none of its own: protocol noise alone, or a type that only changes or annotates
+ * another message (BAILEYS_NON_CONTENT_TYPES). The live path and the history capture drop such a message, and every
+ * list that has to agree with them asks this.
+ */
+export function isNonContent(
+  content: proto.IMessage | null | undefined,
+  getContentType: ContentTypeLib['getContentType'],
+): boolean {
+  const type = contentTypeOf(content, getContentType);
+  return isNoiseOnly(content) || (type !== undefined && BAILEYS_NON_CONTENT_TYPES.has(type));
+}
+
+/**
+ * A live chat update without what a message that is none of its own put in it: its unread count, its time and the
+ * message itself. Baileys counts whatever is not a plain reaction, edit, delete or poll vote as a received message, so
+ * a contact's encrypted edit or reaction, a pin, a keep-in-chat toggle, an album header, an event RSVP, an encrypted
+ * comment or a lone fast-ratchet sender-key distribution listed the chat unread with nothing new to read, and, by its
+ * time, brought back a chat WhatsApp had deleted, which only a message of its own may do. Only an update that counts
+ * exactly one message is recognised here: Baileys' event buffer adds the counts of one flush and keeps the last message
+ * alone, so any other count may hold a message of its own, and is settled with the messages of its flush instead
+ * ({@link withoutNonContentOnlyFlush}). For the same reason the message has to be one Baileys counts, received and with
+ * no stub type: after a contact's text, the account's own pin or edit in the same flush leaves the text's count of one
+ * beside a message that was never counted. The account's own message carries no count at all, so an own count in the
+ * update belongs to something else and leaves it whole.
+ *
+ * Whatever else the update carries (a timer, a name, a mute, a pin, `archived`) is still the chat's. `undefined` says
+ * nothing is left of it but its id, which a store that has never seen the chat would take for a chat of its own.
+ *
+ * One case cannot be told apart: an unread mark set on the phone, or a read, that Baileys delivers in the same flush
+ * just before such a message, as after a reconnect. The buffer folds it into the message's count (a read adds its zero)
+ * and emits exactly what the message alone produces, so the mark is not listed and the read is not seen. The mark stays
+ * on the account, and the phone still shows it.
+ */
+export function withoutNonContentMessage(
+  update: Partial<Chat>,
+  lib: ContentTypeLib | undefined,
+): Partial<Chat> | undefined {
+  const last = nonContentLast(update, lib);
+  if (!last || (last.key?.fromMe === true ? Object.hasOwn(update, 'unreadCount') : update.unreadCount !== 1)) {
+    return update;
+  }
+  return withoutMessageParts(update, false);
+}
+
+/** The update without its message and its time, and without its count unless `keepCount`; undefined when only its id is left. */
+function withoutMessageParts(update: Partial<Chat>, keepCount: boolean): Partial<Chat> | undefined {
+  const rest = { ...update };
+  if (!keepCount) delete rest.unreadCount;
+  delete rest.conversationTimestamp;
+  delete rest.messages;
+  return Object.keys(rest).every(key => key === 'id' || key === 'conditional') ? undefined : rest;
+}
+
+/**
+ * Whether a live chat update ends in a message that is none of its own from a contact and does not count exactly one
+ * message. The library's event buffer adds the counts of a flush, lowers the sum for a message the account read on
+ * another device (the count is gone when it reaches zero) and replaces it for an unread mark, so the count cannot say
+ * whether the chat holds a message of its own. The buffer emits the chat updates of a flush before its messages, so the
+ * answer comes with the messages ({@link countedMessageKind}), and the update is held until they have been seen.
+ */
+export function mayHoldOnlyNonContent(update: Partial<Chat>, lib: ContentTypeLib | undefined): boolean {
+  const last = nonContentLast(update, lib);
+  return !!last && last.key?.fromMe !== true && update.unreadCount !== 1;
+}
+
+/**
+ * The update of a flush that counted no message of its own for the chat, only `noContent` of them that are none of
+ * their own (see {@link mayHoldOnlyNonContent}): without the message and the time, which would date the chat or bring
+ * back one WhatsApp deleted, and without the count when the messages explain it. They add one each and a read on
+ * another device only lowers the sum, so a count from 1 to `noContent` is theirs. One that is not stays: a mark set on
+ * the phone (below zero, or cancelled), more than they add up to, or the zero of a read.
+ */
+export function withoutNonContentOnlyFlush(
+  update: Partial<Chat>,
+  lib: ContentTypeLib | undefined,
+  noContent: number,
+): Partial<Chat> | undefined {
+  const last = nonContentLast(update, lib);
+  if (!last || last.key?.fromMe === true) return update;
+  const count = update.unreadCount;
+  return withoutMessageParts(update, !(typeof count === 'number' && count >= 1 && count <= noContent));
+}
+
+/**
+ * Whether a history chunk or an upsert of a chat ends in a message that is none of its own from a contact and counts
+ * more than one message: the chunk's count is its own plus one for each such message merged into it, and
+ * {@link withoutMergedNonContentMessage} cannot tell from the chunk alone how many were merged. Held as a live update is.
+ */
+export function mayCountSeveralNonContent(update: Partial<Chat>, lib: ContentTypeLib | undefined): boolean {
+  const last = nonContentLast(update, lib);
+  return !!last && last.key?.fromMe !== true && (update.unreadCount ?? 0) >= 2;
+}
+
+/**
+ * How the library's unread count takes a message of a flush: undefined when it does not count it (the account's own,
+ * one with a stub type, or one the library does not take for a real message, such as a plain reaction or a poll vote),
+ * otherwise whether it is none of its own, as {@link withoutNonContentMessage} reads it.
+ */
+export function countedMessageKind(message: WAMessage, lib: CountedMessageLib): 'content' | 'noContent' | undefined {
+  if (message.key.fromMe || message.messageStubType || !message.message || !lib.isRealMessage(message))
+    return undefined;
+  return isNonContent(lib.normalizeMessageContent(message.message) ?? message.message, lib.getContentType)
+    ? 'noContent'
+    : 'content';
+}
+
+/** The chat the library files a message under, as its chat update names it; undefined for a key it cannot file. */
+export function countedChatId(key: WAMessage['key'], lib: CountedMessageLib): string | undefined {
+  try {
+    return lib.jidNormalizedUser(lib.getChatId(key)) || undefined;
+  } catch {
+    return undefined; // the library throws for such a key before it counts the message
+  }
+}
+
+/** The time {@link withoutMergedNonContentMessage} took out of a chat, by the chat it returned. */
+const droppedMessageTimes = new WeakMap<object, number>();
+
+/**
+ * A chat of a history chunk or an upsert, without the time and message of a last message that is none of its own. While
+ * the library's event buffer holds such a chat, it merges a chat update into it: the update's message, its time and its
+ * count added to the chunk's. The chat then reached the store with a time that is the message's, which brings back a
+ * chat WhatsApp deleted, and with the message as its last. The time is taken out only when it is the message's: after a
+ * message that came before the chunk it is the chunk's own, and stays.
+ *
+ * As for a live update ({@link withoutNonContentMessage}), only a chat that counts exactly `count` messages is
+ * recognised, one by default: a received message leaves a count of one, one of the account's own leaves none. A larger
+ * count may hold a message of its own, and a deleted chat that lost its time would drop the count of a text of the same
+ * flush, which is recorded only afterwards and brings the chat back with none. So a chunk that held a count of its own,
+ * or that a text was merged into as well, is left as it is: it keeps the time and message of the last update merged
+ * into it. The lifecycle passes the number of messages of the flush that are none of their own when they are every
+ * message counted for the chat ({@link mayCountSeveralNonContent}).
+ *
+ * The count stays whatever it is: it is the chunk's count plus the count of every update merged into it, and nothing in
+ * the chat says whether the chunk held a count to add to (the library replaces one that is not a number), so the
+ * message's count cannot be told from the rest. A pin merged into a chunk therefore still raises that chat's count by
+ * one, and two of them by two.
+ *
+ * The time that was taken out is the only time the phone gave a chat the session may know nothing else of, which is
+ * listed at the epoch without it. The filter cannot see the session, so it names the time ({@link droppedMessageTime})
+ * and the session store gives it back to a chat that is not deleted and holds no time of its own.
+ */
+export function withoutMergedNonContentMessage(
+  chat: Partial<Chat>,
+  lib: ContentTypeLib | undefined,
+  count = 1,
+): Partial<Chat> {
+  const last = nonContentLast(chat, lib);
+  if (!last || (last.key?.fromMe === true ? (chat.unreadCount ?? 0) > 0 : chat.unreadCount !== count)) return chat;
+  const rest = { ...chat };
+  delete rest.messages;
+  if (last.messageTimestamp != null && Number(rest.conversationTimestamp) === Number(last.messageTimestamp)) {
+    droppedMessageTimes.set(rest, Number(rest.conversationTimestamp));
+    delete rest.conversationTimestamp;
+  }
+  return rest;
+}
+
+/**
+ * The time a chat returned by {@link withoutMergedNonContentMessage} lost because it was only that of its last message,
+ * which is none of its own; undefined for any other chat. A copy of the returned chat names none, so a chat handed on in
+ * another shape keeps the time out, as the filter leaves it.
+ */
+export function droppedMessageTime(chat: object): number | undefined {
+  return droppedMessageTimes.get(chat);
+}
+
+/** The last message of a chat or chat update when it is none of its own and has content and no stub type. */
+function nonContentLast(chat: Partial<Chat>, lib: ContentTypeLib | undefined): proto.IWebMessageInfo | undefined {
+  const last = chat.messages?.[0]?.message;
+  if (!lib || !last?.message || last.messageStubType) return undefined;
+  return isNonContent(lib.normalizeMessageContent(last.message) ?? last.message, lib.getContentType) ? last : undefined;
+}
+
+/**
+ * Map Baileys' `EventResponseMessage.EventResponseType` (UNKNOWN=0, GOING=1, NOT_GOING=2, MAYBE=3)
+ * to the neutral RSVP kind. Matched by number so the mapper needs no runtime proto import.
+ */
+export function mapBaileysEventResponseType(type: number | null | undefined): EventResponseKind {
+  switch (type) {
+    case 1:
+      return 'going';
+    case 2:
+      return 'not_going';
+    case 3:
+      return 'maybe';
+    default:
+      return 'unknown';
+  }
+}
 
 /**
  * Map a Baileys message content-type token (from `getContentType`) to the engine-neutral
@@ -23,6 +310,8 @@ export function mapBaileysMessageType(
     case 'imageMessage':
       return 'image';
     case 'videoMessage':
+    case 'ptvMessage':
+      // A round video note is a VideoMessage under its own content key.
       return 'video';
     case 'audioMessage':
       return isPtt ? 'voice' : 'audio';
@@ -40,7 +329,10 @@ export function mapBaileysMessageType(
     case 'pollCreationMessage':
     case 'pollCreationMessageV2':
     case 'pollCreationMessageV3':
+    case 'pollCreationMessageV4':
+    case 'pollCreationMessageV5':
       // Native polls; WhatsApp bumps the content key across versions, all map to the same neutral type.
+      // V4 and V5 are read from the pinned library's proto schema (see pollCreationOf).
       return 'poll';
     case 'interactiveMessage':
     case 'buttonsMessage':
@@ -100,6 +392,9 @@ export interface BaileysBodyContent {
   pollCreationMessage?: { name?: string | null } | null;
   pollCreationMessageV2?: { name?: string | null } | null;
   pollCreationMessageV3?: { name?: string | null } | null;
+  pollCreationMessageV5?: { name?: string | null } | null;
+  /** A wrapper whose inner message carries the poll under one of the keys above. */
+  pollCreationMessageV4?: { message?: PollCreationKeys<{ name?: string | null }> | null } | null;
   /** A shared WhatsApp event; only its display name is surfaced as text. */
   eventMessage?: { name?: string | null } | null;
   /** The user tapping a business message button: which visible label they pressed. */
@@ -120,6 +415,32 @@ export interface BaileysBodyContent {
     catalog?: { title?: string | null } | null;
   } | null;
 }
+
+/** A poll's question as it reaches the body, bounded like the poll's own copy of it. */
+const pollQuestion = (name: string | null | undefined): string | undefined =>
+  name == null ? undefined : boundPollText(name);
+
+/** The content keys that carry a PollCreationMessage directly. */
+interface PollCreationKeys<P> {
+  pollCreationMessage?: P | null;
+  pollCreationMessageV2?: P | null;
+  pollCreationMessageV3?: P | null;
+  pollCreationMessageV5?: P | null;
+}
+
+/**
+ * The poll a message carries under one of {@link PollCreationKeys}. `pollCreationMessageV4` is a
+ * FutureProofMessage that the library's normalizeMessageContent does not open, so callers read its
+ * inner message with this once, one level down. V4 and V5 (a PollCreationMessage with quiz fields)
+ * are handled from the proto schema of the pinned library; no inbound message under either key has
+ * been captured from a live account.
+ */
+const pollCreationOf = <P>(content: PollCreationKeys<P> | null | undefined): P | undefined =>
+  content?.pollCreationMessage ??
+  content?.pollCreationMessageV2 ??
+  content?.pollCreationMessageV3 ??
+  content?.pollCreationMessageV5 ??
+  undefined;
 
 /**
  * Extract the display text of an inbound Baileys message: plain text first, then a media caption,
@@ -147,9 +468,11 @@ export function extractBaileysBody(content: BaileysBodyContent): string {
     content.interactiveResponseMessage?.body?.text ??
     content.listMessage?.description ??
     content.listMessage?.title ??
-    content.pollCreationMessage?.name ??
-    content.pollCreationMessageV2?.name ??
-    content.pollCreationMessageV3?.name ??
+    pollQuestion(content.pollCreationMessage?.name) ??
+    pollQuestion(content.pollCreationMessageV2?.name) ??
+    pollQuestion(content.pollCreationMessageV3?.name) ??
+    pollQuestion(content.pollCreationMessageV5?.name) ??
+    pollQuestion(pollCreationOf(content.pollCreationMessageV4?.message)?.name) ??
     content.eventMessage?.name ??
     content.buttonsResponseMessage?.selectedDisplayText ??
     content.templateButtonReplyMessage?.selectedDisplayText ??
@@ -163,6 +486,39 @@ export function extractBaileysBody(content: BaileysBodyContent): string {
     content.productMessage?.catalog?.title ??
     ''
   );
+}
+
+/**
+ * The envelopes Baileys' `normalizeMessageContent` opens (Utils/messages.js), in its order: a disappearing
+ * chat's, a view-once item's, a captioned document's, an edit's and a few more. Read here for code that has
+ * no handle on the library, the chat preview recorded synchronously by the session store.
+ */
+const CONTENT_WRAPPERS = [
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'documentWithCaptionMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'editedMessage',
+  'associatedChildMessage',
+  'groupStatusMessage',
+  'groupStatusMessageV2',
+] as const;
+
+/**
+ * The text a message is announced with ({@link extractBaileysBody}, else the label of a native-flow reply
+ * that carries it only in its params), read inside its envelopes as `normalizeMessageContent` would open
+ * them, at most five deep like the library. `''` when it carries none.
+ */
+export function baileysMessageText(message: unknown): string {
+  let content = message as Record<string, { message?: unknown } | null | undefined> | null | undefined;
+  for (let depth = 0; depth < 5 && content; depth++) {
+    const wrapper = CONTENT_WRAPPERS.find(name => content?.[name]);
+    if (!wrapper) break;
+    content = content[wrapper]?.message as typeof content;
+  }
+  if (!content) return '';
+  return extractBaileysBody(content) || extractBaileysButtonReply(content, 'interactiveResponseMessage')?.text || '';
 }
 
 /**
@@ -780,6 +1136,8 @@ interface BaileysContextCarrier {
     quotedMessage?: unknown;
     expiration?: number | null;
     mentionedJid?: string[] | null;
+    isForwarded?: boolean | null;
+    forwardingScore?: number | null;
   } | null;
 }
 
@@ -791,6 +1149,7 @@ export interface BaileysContextContent {
   extendedTextMessage?: (BaileysContextCarrier & { backgroundArgb?: number | null; font?: number | null }) | null;
   imageMessage?: BaileysContextCarrier | null;
   videoMessage?: BaileysContextCarrier | null;
+  ptvMessage?: BaileysContextCarrier | null;
   audioMessage?: BaileysContextCarrier | null;
   documentMessage?: BaileysContextCarrier | null;
   stickerMessage?: BaileysContextCarrier | null;
@@ -801,6 +1160,16 @@ export interface BaileysContextContent {
   templateButtonReplyMessage?: BaileysContextCarrier | null;
   listResponseMessage?: BaileysContextCarrier | null;
   interactiveResponseMessage?: BaileysContextCarrier | null;
+  /** Content types that carry a `contextInfo` of their own and have no extractor beyond it. */
+  contactMessage?: BaileysContextCarrier | null;
+  contactsArrayMessage?: BaileysContextCarrier | null;
+  liveLocationMessage?: BaileysContextCarrier | null;
+  pollCreationMessage?: BaileysContextCarrier | null;
+  pollCreationMessageV2?: BaileysContextCarrier | null;
+  pollCreationMessageV3?: BaileysContextCarrier | null;
+  pollCreationMessageV5?: BaileysContextCarrier | null;
+  /** A poll wrapper; the poll inside it carries the `contextInfo`. */
+  pollCreationMessageV4?: { message?: object | null } | null;
 }
 
 /** Everything the context region of an inbound message yields — not just the quote. */
@@ -811,6 +1180,9 @@ export interface BaileysMessageContext {
   ephemeralDuration?: number;
   /** @mentioned JIDs from `contextInfo.mentionedJid`. */
   mentionedJids?: string[];
+  /** `contextInfo.isForwarded` / `forwardingScore`: set when the sender forwarded the message. */
+  isForwarded?: boolean;
+  forwardingScore?: number;
   /** Styling of an extended-text (status) message: proto `backgroundArgb` (fixed32 ARGB). */
   backgroundArgb?: number;
   /** Styling of an extended-text (status) message: proto `font` (WhatsApp font index). */
@@ -829,6 +1201,7 @@ export function extractBaileysContext(content: BaileysContextContent): BaileysMe
     content.extendedTextMessage ??
     content.imageMessage ??
     content.videoMessage ??
+    content.ptvMessage ??
     content.audioMessage ??
     content.documentMessage ??
     content.stickerMessage ??
@@ -840,21 +1213,31 @@ export function extractBaileysContext(content: BaileysContextContent): BaileysMe
   // A text status's styling rides on the extended-text content (proto backgroundArgb/font) —
   // surface it so the store/viewer can render the story the way it was posted.
   const extText = content.extendedTextMessage;
-  const contextInfo = subForContext?.contextInfo;
+  // A reply can be a poll, contact card, live location, order or event as well, and WhatsApp stamps the
+  // timer on every message in a disappearing chat, so any content node answers when the carriers above
+  // have none. A V4 poll's node is one level down, inside its wrapper.
+  const contexts = Object.values(content)
+    .concat(Object.values(content.pollCreationMessageV4?.message ?? {}))
+    .map(node => (node as BaileysContextCarrier | null | undefined)?.contextInfo);
+  const contextInfo = subForContext?.contextInfo ?? contexts.find(info => info != null);
+  const expiration =
+    contextInfo?.expiration ??
+    contexts.map(info => info?.expiration).find((e): e is number => typeof e === 'number' && e > 0);
 
   const context: BaileysMessageContext = {
-    ephemeralDuration: contextInfo?.expiration ?? undefined,
+    ephemeralDuration: expiration ?? undefined,
     mentionedJids: contextInfo?.mentionedJid ?? undefined,
+    isForwarded: contextInfo?.isForwarded === true ? true : undefined,
+    forwardingScore: typeof contextInfo?.forwardingScore === 'number' ? contextInfo.forwardingScore : undefined,
     backgroundArgb: typeof extText?.backgroundArgb === 'number' ? extText.backgroundArgb : undefined,
     font: typeof extText?.font === 'number' ? extText.font : undefined,
   };
 
   if (contextInfo?.quotedMessage && contextInfo.stanzaId) {
-    // The quote's body comes from the SAME extractor as the live message, so a quoted contact card,
-    // poll or interactive shape carries its text instead of an empty string — matching wwjs, whose
-    // quote is a full Message and therefore shows the same body it would show unquoted.
-    const qm = contextInfo.quotedMessage as BaileysBodyContent;
-    context.quotedMessage = { id: contextInfo.stanzaId, body: extractBaileysBody(qm) };
+    // The quote's body is the text the quoted message is announced with ({@link baileysMessageText}), so a
+    // quoted contact card, poll, interactive shape or native-flow reply carries its text instead of an empty
+    // string. That matches wwjs, whose quote is a full Message and shows the same body it would show unquoted.
+    context.quotedMessage = { id: contextInfo.stanzaId, body: baileysMessageText(contextInfo.quotedMessage) };
   }
 
   return context;
@@ -884,6 +1267,34 @@ export function mapBaileysStatus(status: number | null | undefined): DeliverySta
   }
 }
 
+/** Extract un-truncated poll question, raw options and multi-select flag from normalized content. */
+export function extractBaileysRawPoll(
+  content: proto.IMessage | null | undefined,
+): { name: string; options: string[]; allowMultipleAnswers: boolean } | undefined {
+  const poll = pollCreationOf(content) ?? pollCreationOf(content?.pollCreationMessageV4?.message);
+  if (!poll) return undefined;
+  const options = (poll.options ?? [])
+    .map(option => option.optionName)
+    .filter((option): option is string => typeof option === 'string');
+  if (!options.length) return undefined;
+  return {
+    name: poll.name ?? '',
+    options,
+    allowMultipleAnswers: poll.selectableOptionsCount !== 1,
+  };
+}
+
+/** Extract native poll versions from content already normalized by Baileys. */
+export function extractBaileysPoll(content: proto.IMessage): IncomingMessage['poll'] {
+  const raw = extractBaileysRawPoll(content);
+  if (!raw) return undefined;
+  return {
+    name: boundPollText(raw.name),
+    options: boundPollOptions(raw.options),
+    allowMultipleAnswers: raw.allowMultipleAnswers,
+  };
+}
+
 /**
  * The subset of a Baileys `WAMessage` the adapter reads (after proto extraction) to build the
  * base of an {@link IncomingMessage}. Declared explicitly so the neutral-shape logic is
@@ -891,10 +1302,10 @@ export function mapBaileysStatus(status: number | null | undefined): DeliverySta
  */
 export interface BaileysIncomingFields {
   id: string;
-  /** The chat JID (`key.remoteJid`): a contact, a `@g.us` group, or `status@broadcast`. */
+  /** The chat JID (`key.remoteJid`): a contact, a `@g.us` group, `status@broadcast`, or a broadcast list. */
   remoteJid: string;
   fromMe: boolean;
-  /** Group sender (`key.participant`); `remoteJid` is the group JID for group messages. */
+  /** Sender in a group, status or broadcast list (`key.participant`); `remoteJid` names the chat. */
   participant?: string;
   body: string;
   /** Result of `getContentType(msg.message)`. */
@@ -914,6 +1325,7 @@ export interface BaileysIncomingFields {
   /** Pre-extracted commerce ids. Populated by the adapter for `orderMessage` / `productMessage`. */
   order?: IncomingMessage['order'];
   product?: IncomingMessage['product'];
+  poll?: IncomingMessage['poll'];
   /** Pre-extracted button/list reply. Populated by the adapter when the user tapped a control. */
   button?: IncomingMessage['button'];
   /** Pre-extracted prompt choices. Populated by the adapter for business button/list prompts. */
@@ -924,6 +1336,9 @@ export interface BaileysIncomingFields {
   ephemeralDuration?: number;
   /** @mentioned engine JIDs from `contextInfo.mentionedJid`; normalized and surfaced as `mentionedIds`. */
   mentionedJids?: string[];
+  /** Forwarded flag and count from `contextInfo`; surfaced as `isForwarded` / `forwardingScore`. */
+  isForwarded?: boolean;
+  forwardingScore?: number;
   /** Styling of an extended-text (status) message: proto `backgroundArgb` (fixed32 ARGB). */
   backgroundArgb?: number;
   /** Styling of an extended-text (status) message: proto `font` (WhatsApp font index). */
@@ -931,10 +1346,65 @@ export interface BaileysIncomingFields {
 }
 
 /**
- * Build a neutral {@link IncomingMessage} from extracted Baileys fields. The chat is always
- * `remoteJid` (Baileys reports the conversation directly); `fromMe` only flips from/to. The group
- * sender — and likewise the poster of a status broadcast — lives in `participant` (exposed as
- * `author`), matching the wwjs convention where `from` is the group JID / broadcast channel.
+ * The chat a message belongs to, from its raw key: `remoteJid`, except for a broadcast-list message
+ * the account received, which belongs to the 1:1 chat with its sender (`participant`). Mirrors
+ * Baileys' own `getChatId` (Utils/process-message.js), which files the chat list the same way, but
+ * falls back to the list instead of throwing when the key names no participant.
+ */
+export function baileysChatJid(remoteJid: string, participant: string | null | undefined, fromMe: boolean): string {
+  const isList = remoteJid.endsWith('@broadcast') && remoteJid !== 'status@broadcast';
+  return isList && !fromMe && participant ? participant : remoteJid;
+}
+
+/**
+ * Whether a stored key belongs to the chat `chatId` names: the chat the message is reported under
+ * ({@link baileysChatJid}), or the raw `remoteJid`, which a client may still hold for a list message.
+ * Both sides go through `neutral`, so the dialects of one chat compare equal.
+ */
+export function storedKeyInChat(
+  key: { remoteJid?: string | null; participant?: string | null; fromMe?: boolean | null },
+  chatId: string,
+  neutral: (jid: string) => string,
+): boolean {
+  const raw = key.remoteJid ?? '';
+  const want = neutral(chatId);
+  return neutral(raw) === want || neutral(baileysChatJid(raw, key.participant, key.fromMe === true)) === want;
+}
+
+/** Match a stored LID/phone alias only through a reported persisted pairing. */
+export async function storedKeyInChatPersisted(
+  key: { remoteJid?: string | null; participant?: string | null; fromMe?: boolean | null },
+  chatId: string,
+  resolveLid?: (jid: string) => Promise<string | null>,
+): Promise<boolean> {
+  if (storedKeyInChat(key, chatId, toNeutralJid)) return true;
+  if (!resolveLid) return false;
+  const want = parseWaId(chatId);
+  for (const raw of [key.remoteJid ?? '', baileysChatJid(key.remoteJid ?? '', key.participant, key.fromMe === true)]) {
+    const stored = parseWaId(raw);
+    if (!((stored.kind === 'lid' && want.kind === 'user') || (stored.kind === 'user' && want.kind === 'lid'))) continue;
+    const lid = stored.kind === 'lid' ? raw : chatId;
+    const phone = stored.kind === 'user' ? stored.userPart : want.userPart;
+    if ((await resolveLid(lid).catch(() => null)) === phone) return true;
+  }
+  return false;
+}
+
+/**
+ * The participant a live key names, or undefined when it names none. Baileys passes every live key
+ * through cleanMessage, which writes jidNormalizedUser(participant) back, and that is '' for the absent
+ * participant of a 1:1 chat. `??` keeps the empty string, which then reads as a sender that is nobody.
+ */
+export function keyParticipant(key: { participant?: string | null }): string | undefined {
+  return key.participant ? key.participant : undefined;
+}
+
+/**
+ * Build a neutral {@link IncomingMessage} from extracted Baileys fields. The chat is `remoteJid`
+ * (Baileys reports the conversation directly), except that a received broadcast-list message is filed
+ * under its sender's chat (see {@link baileysChatJid}); `fromMe` only flips from/to. The group sender,
+ * the poster of a status broadcast and the sender of a broadcast-list message all live in
+ * `participant` (exposed as `author`).
  */
 export function buildIncomingMessageFromBaileys(
   fields: BaileysIncomingFields,
@@ -946,7 +1416,7 @@ export function buildIncomingMessageFromBaileys(
   const rawChatId = fields.remoteJid;
   const isGroup = rawChatId.endsWith('@g.us');
   const isStatusBroadcast = rawChatId === 'status@broadcast';
-  const chatId = normalizeJid(rawChatId);
+  const chatId = normalizeJid(baileysChatJid(rawChatId, fields.participant, fields.fromMe));
   const self = normalizeJid(fields.selfJid ?? '');
 
   const incoming: IncomingMessage = {
@@ -965,17 +1435,18 @@ export function buildIncomingMessageFromBaileys(
     isStatusBroadcast,
   };
 
-  // The sender behind a group message — or the poster behind a status broadcast — lives in
-  // `participant` (exposed as `author`), matching the wwjs convention where `from` is the group JID
-  // (or the shared status@broadcast channel). Without the status arm, buildIncomingStatus can only
-  // resolve the poster to the pseudo-JID itself and drops every Baileys status.
-  if ((isGroup || isStatusBroadcast) && fields.participant) {
+  // The sender behind a group message, the poster behind a status broadcast and the sender behind a
+  // broadcast-list message all live in `participant` (exposed as `author`). Without the status arm,
+  // buildIncomingStatus can only resolve the poster to the pseudo-JID itself and drops every Baileys
+  // status; the list arm keeps `author` on a list message too, where it repeats the chat's sender
+  // (or names the account, for a list message it sent).
+  if ((isGroup || rawChatId.endsWith('@broadcast')) && fields.participant) {
     incoming.author = normalizeJid(fields.participant);
   }
 
   // The lid check uses the RAW sender (participant in a group, else the chat JID) before normalization.
-  const senderJid = fields.participant ?? rawChatId;
-  if (senderJid.endsWith('@lid')) {
+  const senderJid = fields.participant ? fields.participant : rawChatId;
+  if (!fields.fromMe && senderJid.endsWith('@lid')) {
     incoming.isLidSender = true;
   }
 
@@ -994,6 +1465,8 @@ export function buildIncomingMessageFromBaileys(
   if (fields.media) {
     incoming.media = fields.media;
   }
+
+  if (fields.poll) incoming.poll = fields.poll;
 
   if (fields.location) {
     incoming.location = fields.location;
@@ -1033,6 +1506,15 @@ export function buildIncomingMessageFromBaileys(
   // (message-mapper.ts:90), consumed by command targeting and the `mentions` webhook filter.
   if (fields.mentionedJids && fields.mentionedJids.length > 0) {
     incoming.mentionedIds = fields.mentionedJids.map(normalizeJid);
+  }
+
+  // Parity with the wwjs mapper: mark forwarded content so it is not attributed to the sender, gated
+  // on a positive score the same way ephemeralDuration is, above.
+  if (fields.isForwarded === true) {
+    incoming.isForwarded = true;
+    if (typeof fields.forwardingScore === 'number' && fields.forwardingScore > 0) {
+      incoming.forwardingScore = fields.forwardingScore;
+    }
   }
 
   return incoming;

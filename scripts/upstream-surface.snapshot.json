@@ -1,6 +1,6 @@
 {
   "whatsapp-web.js": {
-    "version": "1.34.7",
+    "version": "1.34.8",
     "clientMethods": [
       "acceptChannelAdminInvite",
       "acceptInvite",
@@ -119,7 +119,7 @@
     ]
   },
   "baileys": {
-    "version": "7.0.0-rc13",
+    "version": "7.0.0-rc14",
     "socketMethods": [
       "addChatLabel",
       "addLabel",

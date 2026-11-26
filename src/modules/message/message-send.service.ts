@@ -1,19 +1,29 @@
 import { Injectable, BadRequestException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { markEngineSendFailure } from '../../common/errors/engine-send-failure';
+import { mergeSentMetadata, updateMessageMetadata } from './message-metadata';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository, QueryDeepPartialEntity } from 'typeorm';
-import { SessionService } from '../session/session.service';
+import { SessionService, linkPreviewDefault } from '../session/session.service';
 import { MessageProjector } from '../session/message-projector.service';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { SendTextMessageDto, SendMediaMessageDto, SendAudioMessageDto, MessageResponseDto } from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
-import { assertBase64WithinMediaCap, stripBase64DataUri } from './media-cap.util';
-import { MediaInput, IWhatsAppEngine, MessageResult } from '../../engine/interfaces/whatsapp-engine.interface';
+import { assertBase64WithinMediaCap, resolveMediaBody, stripBase64DataUri } from './media-cap.util';
+import { clientFacingSsrfError } from '../../common/media/client-facing-ssrf-error';
+import { LINK_PREVIEW_THUMBNAIL_MAX_BYTES } from '../../common/media/load-remote-media';
+import { isMediaUrl, MEDIA_URL_MESSAGE } from '../../common/media/media-url';
+import {
+  CustomLinkPreview,
+  MediaInput,
+  IWhatsAppEngine,
+  MessageResult,
+} from '../../engine/interfaces/whatsapp-engine.interface';
 import { Message, MessageDirection, MessageStatus } from './entities/message.entity';
 import { HookManager, applySendingGate } from '../../core/hooks';
-import { SendPacingService, countsTowardSendBreaker } from './send-pacing.service';
+import { SendPacingService, SettleAdmission, countsTowardSendBreaker } from './send-pacing.service';
 import { TemplateService } from '../template/template.service';
-import { renderTemplate } from '../../common/utils/template-render';
+import { renderedLength, renderTemplate, TemplateRenderError } from '../../common/utils/template-render';
 import { createLogger } from '../../common/services/logger.service';
 import { SsrfBlockedError, SSRF_BLOCKED_CLIENT_MESSAGE } from '../../common/security/ssrf-guard';
 import { resolveFeatureFlags } from '../../config/feature-flags';
@@ -21,7 +31,18 @@ import { isUniqueViolation } from '../../common/utils/db-errors';
 import { ChatMediaArchiveService } from '../chat-media/chat-media-archive.service';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { resolveJidCandidates } from '../../engine/identity/jid-candidates';
-import { isMediaUrl, MEDIA_URL_MESSAGE } from '../../common/media/media-url';
+import { captureSessionWrites, SessionWriteScope } from '../../common/utils/session-write-scope';
+import { MEDIA_MESSAGE_TYPES, OMITTED_MEDIA } from '../session/message-row.mapper';
+
+/**
+ * Outbound statuses whose media is eligible for archiving. An echo row merged after a fast ack can
+ * already be DELIVERED or READ when `emitPersisted` runs, while PENDING and FAILED remain excluded.
+ */
+const ARCHIVABLE_OUTBOUND_STATUSES: ReadonlySet<MessageStatus> = new Set([
+  MessageStatus.SENT,
+  MessageStatus.DELIVERED,
+  MessageStatus.READ,
+]);
 
 /** Default cap on a rendered template's final text; overridable via TEMPLATE_RENDER_MAX_CHARS. */
 export const DEFAULT_TEMPLATE_RENDER_MAX_CHARS = 64 * 1024;
@@ -35,6 +56,16 @@ export const DEFAULT_TEMPLATE_RENDER_MAX_CHARS = 64 * 1024;
 function isUrlPointerMetadata(metadata: Record<string, unknown> | undefined): boolean {
   const data = (metadata as { media?: { data?: unknown } } | undefined)?.media?.data;
   return typeof data === 'string' && /^https?:\/\//i.test(data);
+}
+
+/**
+ * Asking to suppress the preview AND to attach one is a contradiction, and guessing which half
+ * the caller meant would send a message they did not ask for either way.
+ */
+function assertOnePreviewChoice(dto: SendTextMessageDto): void {
+  if (dto.linkPreview === false && dto.customLinkPreview) {
+    throw new BadRequestException('linkPreview: false cannot be combined with customLinkPreview');
+  }
 }
 
 /** Persistence payload for one outbound row written by {@link MessageSendService.saveOutgoingMessage}. */
@@ -70,7 +101,7 @@ export interface SaveOutgoingMessageData {
  *
  * Backpressure is applied at the edges instead: bulk sends self-throttle via
  * `delayBetweenMessages` (default 3s) and a per-process concurrent-batch cap (see
- * `BulkMessageService`), and the global throttler enforces per-key rate limits.
+ * `BulkMessageService`), and the global throttler enforces per-route, per-client-IP rate limits.
  */
 @Injectable()
 export class MessageSendService {
@@ -102,26 +133,80 @@ export class MessageSendService {
     private readonly messageProjector?: MessageProjector,
   ) {}
 
-  async sendText(sessionId: string, dto: SendTextMessageDto): Promise<MessageResponseDto> {
-    // Asking to suppress the preview AND to attach one is a contradiction, and guessing which half
-    // the caller meant would send a message they did not ask for either way.
-    if (dto.linkPreview === false && dto.customLinkPreview) {
-      throw new BadRequestException('linkPreview: false cannot be combined with customLinkPreview');
+  sendText(sessionId: string, dto: SendTextMessageDto): Promise<MessageResponseDto> {
+    return this.sendTextInternal(sessionId, dto, this.isInitiatedDuringMessageSent());
+  }
+
+  private isInitiatedDuringMessageSent(): boolean {
+    return this.hookManager?.isEventInFlight?.('message:sent') === true;
+  }
+
+  /**
+   * Run an engine send while coordinating async own-send echo suppression.
+   * When the send started inside a `message:sent` hook (captured synchronously at send entry so
+   * fire-and-forget handlers stay covered), holds an echo-origin barrier across the engine call and
+   * records `result.id` BEFORE releasing it so early `message_create` echoes always see the mark.
+   */
+  private async runEngineSend(
+    sessionId: string,
+    initiatedDuringMessageSent: boolean,
+    invoke: () => Promise<MessageResult>,
+  ): Promise<MessageResult> {
+    if (!initiatedDuringMessageSent) {
+      return invoke();
     }
-    const finalDto = await this.applySendingGate(sessionId, 'text', dto);
+    const release = this.hookManager?.beginEchoOriginSend?.(sessionId);
+    try {
+      const result = await invoke();
+      if (result.id) {
+        this.hookManager?.markEchoOrigin?.(sessionId, result.id);
+      }
+      return result;
+    } finally {
+      release?.();
+    }
+  }
 
-    const engine = this.getEngine(sessionId);
+  private async sendTextInternal(
+    sessionId: string,
+    dto: SendTextMessageDto,
+    initiatedDuringMessageSent: boolean,
+  ): Promise<MessageResponseDto> {
+    assertOnePreviewChoice(dto);
+    const {
+      message,
+      finalDto,
+      engine,
+      prepared: customPreview,
+      sessionLinkPreview,
+    } = await this.applySendingGate(
+      sessionId,
+      'text',
+      dto,
+      finalDto => ({
+        chatId: finalDto.chatId,
+        body: finalDto.text,
+        type: 'text',
+        quotedMessageId: finalDto.quotedMessageId,
+      }),
+      (d: SendTextMessageDto) => {
+        // Again on what the gate returned: a handler can rewrite the send into the same contradiction.
+        assertOnePreviewChoice(d);
+        return this.buildCustomPreview(d.customLinkPreview);
+      },
+      initiatedDuringMessageSent,
+    );
 
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: finalDto.text,
-      type: 'text',
-      quotedMessageId: finalDto.quotedMessageId,
-    });
-
-    // Opt-in humanising "typing…" pause before the actual send (anti-automation signal).
+    // Humanising "typing…" pause before the actual send (anti-automation signal). On by default;
+    // SIMULATE_TYPING=false disables it.
     await this.simulateTypingIfEnabled(engine, finalDto.chatId, finalDto.text);
+
+    // The session's default fills in only when the send left the preview open: a value in the
+    // request, or a preview the caller supplied, is the caller's choice and always wins. Only a
+    // boolean is a choice: a plugin's send and a gate rewrite arrive without the DTO's rules, and
+    // the engines read anything else as unset.
+    const requested = typeof finalDto.linkPreview === 'boolean' ? finalDto.linkPreview : undefined;
+    const linkPreview = requested ?? (customPreview ? undefined : sessionLinkPreview);
 
     let result: MessageResult;
     try {
@@ -129,18 +214,20 @@ export class MessageSendService {
       // nor a preview choice keeps its two-argument shape, and one with mentions alone keeps its
       // three — trailing `undefined`s would be harmless to the engines but would rewrite the call
       // shape of every existing send for no behavioural gain.
-      const { linkPreview, customLinkPreview, quotedMessageId } = finalDto;
-      if (linkPreview !== undefined || customLinkPreview || quotedMessageId) {
-        result = await engine.sendTextMessage(finalDto.chatId, finalDto.text, finalDto.mentions, {
-          ...(linkPreview === undefined ? {} : { linkPreview }),
-          ...(customLinkPreview ? { customPreview: customLinkPreview } : {}),
-          ...(quotedMessageId ? { quotedMessageId } : {}),
-        });
-      } else if (finalDto.mentions?.length) {
-        result = await engine.sendTextMessage(finalDto.chatId, finalDto.text, finalDto.mentions);
-      } else {
-        result = await engine.sendTextMessage(finalDto.chatId, finalDto.text);
-      }
+      const { quotedMessageId } = finalDto;
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () => {
+        if (linkPreview !== undefined || customPreview || quotedMessageId) {
+          return engine.sendTextMessage(finalDto.chatId, finalDto.text, finalDto.mentions, {
+            ...(linkPreview === undefined ? {} : { linkPreview }),
+            ...(customPreview ? { customPreview } : {}),
+            ...(quotedMessageId ? { quotedMessageId } : {}),
+          });
+        }
+        if (finalDto.mentions?.length) {
+          return engine.sendTextMessage(finalDto.chatId, finalDto.text, finalDto.mentions);
+        }
+        return engine.sendTextMessage(finalDto.chatId, finalDto.text);
+      });
     } catch (error) {
       // The SEND itself failed — mark FAILED + fire message:failed (a post-send persistence fault is
       // handled separately by persistSentState and must NOT land here).
@@ -156,14 +243,32 @@ export class MessageSendService {
 
   /**
    * Run the pre-send `message:sending` plugin gate for one outbound message and return the
-   * (possibly plugin-modified) input, or throw BadRequestException if a plugin blocked the send.
+   * (possibly plugin-modified) input with the session's engine, prepared data and durable PENDING
+   * row, or throw BadRequestException if a plugin blocked the send.
    * Centralised so EVERY public sender in this class — text, media, extended (location/contact/
    * poll/sticker/reply/forward) — passes through the same moderation chokepoint, instead of only
    * `sendText`. The edit path is gated by the twin method in MessageService (the query side of
    * the send/query split), on the same core/hooks/sending-gate implementation shared with
    * StatusService.
    */
-  private async applySendingGate<T extends object>(sessionId: string, type: string, input: T): Promise<T> {
+  private async applySendingGate<T extends object, P = undefined>(
+    sessionId: string,
+    type: string,
+    input: T,
+    buildPending: (finalDto: T, prepared: P) => SaveOutgoingMessageData | Promise<SaveOutgoingMessageData>,
+    prepare?: (finalDto: T) => P,
+    initiatedDuringMessageSentOverride?: boolean,
+  ): Promise<{
+    finalDto: T;
+    engine: IWhatsAppEngine;
+    prepared: P;
+    message: Message;
+    sessionLinkPreview?: boolean;
+    initiatedDuringMessageSent: boolean;
+  }> {
+    // Capture synchronously before the first await so fire-and-forget `message:sent` handlers
+    // still propagate echo suppression even after HookManager.runInFlight clears its ALS scope.
+    const initiatedDuringMessageSent = initiatedDuringMessageSentOverride ?? this.isInitiatedDuringMessageSent();
     // Pacing runs BEFORE the plugin gate, so a send that policy forbids never reaches a plugin at
     // all — plugins should not be asked to moderate, or given the chance to rewrite, traffic that is
     // not going to be sent. The consequence is deliberate and documented in the hook contract: a
@@ -174,8 +279,41 @@ export class MessageSendService {
     // its persisted row still drained the cold budget. Edit carries a chatId too; the edited
     // message's own row already makes that chat warm, so the gate is a no-op there.
     const target = input as { chatId?: string; toChatId?: string };
-    await this.pacing.assertSendAllowed(sessionId, target.chatId ?? target.toChatId);
-    return applySendingGate(this.hookManager, sessionId, type, input, 'MessageService');
+    const lifetime = captureSessionWrites(
+      this.messageRepository.manager?.connection ?? this.messageRepository,
+      sessionId,
+    );
+    let release: SettleAdmission | undefined;
+    // Everything a sender does before its PENDING row is written runs in here (the plugin gate, the
+    // engine lookup, preparation and initial persistence), so a failure hands its pacing admission back: with no
+    // row it never counts, and holding it would refuse the caller's next send near the cap.
+    let persisted = false;
+    try {
+      release = await this.pacing.assertSendAllowed(sessionId, target.chatId ?? target.toChatId, {
+        whilePreparing: true,
+      });
+      if (release) lifetime.onRetire(release);
+      lifetime.assertCurrent();
+      const finalDto = await applySendingGate(this.hookManager, sessionId, type, input, 'MessageService');
+      lifetime.assertCurrent();
+      const engine = this.getEngine(sessionId);
+      const prepared = prepare?.(finalDto) as P;
+      let sessionLinkPreview: boolean | undefined;
+      const message = await this.saveOutgoingMessage(
+        sessionId,
+        await buildPending(finalDto, prepared),
+        lifetime,
+        config => {
+          sessionLinkPreview = linkPreviewDefault(config) ?? undefined;
+        },
+      );
+      lifetime.assertCurrent();
+      persisted = true;
+      return { finalDto, engine, prepared, message, sessionLinkPreview, initiatedDuringMessageSent };
+    } finally {
+      release?.(persisted);
+      lifetime.close();
+    }
   }
 
   /**
@@ -192,40 +330,47 @@ export class MessageSendService {
     input: unknown,
     error: unknown,
   ): Promise<never> {
-    // Only failures that say something about the account's standing feed the breaker: adapters also
-    // raise client-fault and engine-state errors from inside this call (a blocked media URL, an
-    // unsupported capability, a disconnected socket), and counting those let a client sending bad
-    // requests trip the breaker on a healthy session.
-    if (countsTowardSendBreaker(error)) {
-      this.pacing.recordSendFailure(sessionId);
-      // The same classification picks the failures worth a log line. Otherwise an engine-side failure
-      // leaves only Nest's generic `[ExceptionsHandler]` line, with no session, chat or message type to
-      // correlate it with.
-      this.logger.warn(`Send failed in the engine (${type})`, {
-        sessionId,
-        chatId: message.chatId,
-        messageId: message.id,
-        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-      });
+    try {
+      // Only failures that say something about the account's standing feed the breaker: adapters also
+      // raise client-fault and engine-state errors from inside this call (a blocked media URL, an
+      // unsupported capability, a disconnected socket), and counting those let a client sending bad
+      // requests trip the breaker on a healthy session.
+      if (countsTowardSendBreaker(error)) {
+        this.pacing.recordSendFailure(sessionId);
+        // The same classification picks the failures worth a log line. Otherwise an engine-side failure
+        // leaves only Nest's generic `[ExceptionsHandler]` line, with no session, chat or message type to
+        // correlate it with.
+        this.logger.warn(`Send failed in the engine (${type})`, {
+          sessionId,
+          chatId: message.chatId,
+          messageId: message.id,
+          error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+          // An EnginePageError keeps the full in-page summary (stack, own properties) here only.
+          ...(error instanceof Error && error.cause instanceof Error ? { cause: error.cause.message } : {}),
+        });
+      }
+      await this.saveFailedMessage(message);
+      // Sanitize the hook payload: an SSRF block's raw .message names the resolved internal address
+      // (a recon/DNS-rebind oracle); the client-facing throw below already maps it to a generic
+      // message via clientFacingSsrfError, and the message:failed hook must not expose more than the
+      // client sees. Now that every media/extended sender routes here, this is the chokepoint that
+      // keeps SSRF detail out of plugin hands (bulk does the same via sanitizeBatchError).
+      const hookError =
+        error instanceof SsrfBlockedError
+          ? SSRF_BLOCKED_CLIENT_MESSAGE
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      await this.hookManager.execute(
+        'message:failed',
+        { sessionId, error: hookError, input, type },
+        { sessionId, source: 'MessageService' },
+      );
+      throw clientFacingSsrfError(error);
+    } catch (failure) {
+      // HTTP status alone cannot prove whether an engine accepted the message before failing.
+      throw markEngineSendFailure(failure);
     }
-    await this.saveFailedMessage(message);
-    // Sanitize the hook payload: an SSRF block's raw .message names the resolved internal address
-    // (a recon/DNS-rebind oracle) — the client-facing throw below already maps it to a generic
-    // message via toClientFacingError, and the message:failed hook must not expose more than the
-    // client sees. Now that every media/extended sender routes here, this is the chokepoint that
-    // keeps SSRF detail out of plugin hands (bulk does the same via sanitizeBatchError).
-    const hookError =
-      error instanceof SsrfBlockedError
-        ? SSRF_BLOCKED_CLIENT_MESSAGE
-        : error instanceof Error
-          ? error.message
-          : String(error);
-    await this.hookManager.execute(
-      'message:failed',
-      { sessionId, error: hookError, input, type },
-      { sessionId, source: 'MessageService' },
-    );
-    throw this.toClientFacingError(error);
   }
 
   /**
@@ -238,56 +383,85 @@ export class MessageSendService {
    *
    * The FINAL rendered text is capped at template.renderMaxChars (default 64 KiB): caller-supplied
    * variables can inflate a small template unboundedly, so an over-cap render is rejected with a
-   * 400 naming the limit rather than truncated silently or pushed to the engine/DB as-is.
+   * 400 naming the limit rather than truncated silently or pushed to the engine/DB as-is. The length
+   * is measured before anything is rendered, so a refused request never allocates the oversized text.
    */
   async sendTemplate(sessionId: string, dto: SendTemplateMessageDto): Promise<MessageResponseDto> {
+    const initiatedDuringMessageSent = this.isInitiatedDuringMessageSent();
     const template = await this.templateService.resolve(sessionId, {
       templateId: dto.templateId,
       templateName: dto.templateName,
     });
 
     const vars = dto.vars ?? {};
-    const segments = [template.header, template.body, template.footer]
-      .filter((segment): segment is string => segment != null && segment.length > 0)
-      .map(segment => renderTemplate(segment, vars));
-    const text = segments.join('\n\n');
+    const parts = [template.header, template.body, template.footer].filter(
+      (segment): segment is string => segment != null && segment.length > 0,
+    );
+    const separator = '\n\n';
 
     const maxChars =
       this.configService?.get<number>('template.renderMaxChars', DEFAULT_TEMPLATE_RENDER_MAX_CHARS) ??
       DEFAULT_TEMPLATE_RENDER_MAX_CHARS;
-    if (text.length > maxChars) {
-      throw new BadRequestException(
-        `Rendered template is ${text.length} characters, over the ${maxChars}-character limit`,
-      );
+    let rendered: string[];
+    try {
+      const length =
+        parts.reduce((sum, part) => sum + renderedLength(part, vars), 0) +
+        separator.length * Math.max(0, parts.length - 1);
+      if (length > maxChars) {
+        throw new BadRequestException(
+          `Rendered template is ${length} characters, over the ${maxChars}-character limit`,
+        );
+      }
+      rendered = parts.map(part => renderTemplate(part, vars));
+    } catch (error) {
+      if (error instanceof TemplateRenderError) throw new BadRequestException(error.message);
+      throw error;
     }
+    // send-text refuses an empty text before anything is stored or sent; a render that leaves none is the same. Each
+    // part is tested, not the joined text: the separator between empty parts would make it non-empty.
+    if (rendered.every(part => !part)) throw new BadRequestException('Rendered template is empty');
+    const text = rendered.join(separator);
 
-    return this.sendText(sessionId, {
-      chatId: dto.chatId,
-      text,
-      mentions: dto.mentions,
-      linkPreview: dto.linkPreview,
-    });
+    return this.sendTextInternal(
+      sessionId,
+      {
+        chatId: dto.chatId,
+        text,
+        mentions: dto.mentions,
+        linkPreview: dto.linkPreview,
+      },
+      initiatedDuringMessageSent,
+    );
   }
 
   async sendImage(sessionId: string, dto: SendMediaMessageDto): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'image', dto);
-    const engine = this.getEngine(sessionId);
-    const media = this.buildMediaInput(finalDto);
-
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: finalDto.caption || '',
-      type: 'image',
-      quotedMessageId: finalDto.quotedMessageId,
-      metadata: {
-        media: { mimetype: finalDto.mimetype, filename: finalDto.filename, data: media.data },
-      },
-    });
+    const {
+      message,
+      finalDto,
+      engine,
+      prepared: media,
+      initiatedDuringMessageSent,
+    } = await this.applySendingGate(
+      sessionId,
+      'image',
+      dto,
+      (finalDto, media) => ({
+        chatId: finalDto.chatId,
+        body: finalDto.caption || '',
+        type: 'image',
+        quotedMessageId: finalDto.quotedMessageId,
+        metadata: {
+          media: { mimetype: finalDto.mimetype, filename: finalDto.filename, data: media.data },
+        },
+      }),
+      (d: SendMediaMessageDto) => this.buildMediaInput(d),
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.sendImageMessage(finalDto.chatId, media);
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.sendImageMessage(finalDto.chatId, media),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'image', message, finalDto, error);
     }
@@ -295,24 +469,33 @@ export class MessageSendService {
   }
 
   async sendVideo(sessionId: string, dto: SendMediaMessageDto): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'video', dto);
-    const engine = this.getEngine(sessionId);
-    const media = this.buildMediaInput(finalDto);
-
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: finalDto.caption || '',
-      type: 'video',
-      quotedMessageId: finalDto.quotedMessageId,
-      metadata: {
-        media: { mimetype: finalDto.mimetype, filename: finalDto.filename, data: media.data },
-      },
-    });
+    const {
+      message,
+      finalDto,
+      engine,
+      prepared: media,
+      initiatedDuringMessageSent,
+    } = await this.applySendingGate(
+      sessionId,
+      'video',
+      dto,
+      (finalDto, media) => ({
+        chatId: finalDto.chatId,
+        body: finalDto.caption || '',
+        type: 'video',
+        quotedMessageId: finalDto.quotedMessageId,
+        metadata: {
+          media: { mimetype: finalDto.mimetype, filename: finalDto.filename, data: media.data },
+        },
+      }),
+      (d: SendMediaMessageDto) => this.buildMediaInput(d),
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.sendVideoMessage(finalDto.chatId, media);
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.sendVideoMessage(finalDto.chatId, media),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'video', message, finalDto, error);
     }
@@ -323,30 +506,40 @@ export class MessageSendService {
     // Label a PTT send 'voice' in the gate (not 'audio') so message:sending, message:failed, and the
     // persisted row all carry the same type for one outbound voice note — failSend and the saved row
     // already use `finalDto.ptt ? 'voice' : 'audio'`.
-    const finalDto = await this.applySendingGate(sessionId, dto.ptt ? 'voice' : 'audio', dto);
-    const engine = this.getEngine(sessionId);
-    // Voice notes need a real audio codec; default to ogg/opus when the caller omits a mimetype so the
-    // wire message and the persisted record agree. Resolved BEFORE buildMediaInput so its base64
-    // mimetype guard sees the effective type. buildMediaInput itself stays generic (shared by all media).
-    const audioDto =
-      finalDto.ptt && !finalDto.mimetype ? { ...finalDto, mimetype: 'audio/ogg; codecs=opus' } : finalDto;
-    const media = this.buildMediaInput(audioDto);
-    media.ptt = finalDto.ptt;
-
-    // Save message as pending BEFORE sending. A PTT send is a 'voice' note (matches inbound
-    // classification, the outbound webhook echo, stats, and the dashboard), not a plain 'audio' file.
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      type: finalDto.ptt ? 'voice' : 'audio',
-      metadata: {
-        media: { mimetype: audioDto.mimetype, filename: finalDto.filename, data: media.data },
+    const {
+      message,
+      finalDto,
+      engine,
+      prepared: { media },
+      initiatedDuringMessageSent,
+    } = await this.applySendingGate(
+      sessionId,
+      dto.ptt ? 'voice' : 'audio',
+      dto,
+      (finalDto, { audioDto, media }) => ({
+        chatId: finalDto.chatId,
+        type: finalDto.ptt ? 'voice' : 'audio',
+        metadata: {
+          media: { mimetype: audioDto.mimetype, filename: finalDto.filename, data: media.data },
+        },
+        quotedMessageId: finalDto.quotedMessageId,
+      }),
+      (gated: SendAudioMessageDto) => {
+        // Voice notes need a real audio codec; default to ogg/opus when the caller omits a mimetype so the
+        // wire message and the persisted record agree. Resolved BEFORE buildMediaInput so its base64
+        // mimetype guard sees the effective type. buildMediaInput itself stays generic (shared by all media).
+        const audioDto = gated.ptt && !gated.mimetype ? { ...gated, mimetype: 'audio/ogg; codecs=opus' } : gated;
+        const media = this.buildMediaInput(audioDto);
+        media.ptt = gated.ptt;
+        return { audioDto, media };
       },
-      quotedMessageId: finalDto.quotedMessageId,
-    });
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.sendAudioMessage(finalDto.chatId, media);
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.sendAudioMessage(finalDto.chatId, media),
+      );
     } catch (error) {
       return this.failSend(sessionId, finalDto.ptt ? 'voice' : 'audio', message, finalDto, error);
     }
@@ -354,24 +547,33 @@ export class MessageSendService {
   }
 
   async sendDocument(sessionId: string, dto: SendMediaMessageDto): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'document', dto);
-    const engine = this.getEngine(sessionId);
-    const media = this.buildMediaInput(finalDto);
-
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: finalDto.caption || finalDto.filename || '',
-      type: 'document',
-      quotedMessageId: finalDto.quotedMessageId,
-      metadata: {
-        media: { mimetype: finalDto.mimetype, filename: finalDto.filename, data: media.data },
-      },
-    });
+    const {
+      message,
+      finalDto,
+      engine,
+      prepared: media,
+      initiatedDuringMessageSent,
+    } = await this.applySendingGate(
+      sessionId,
+      'document',
+      dto,
+      (finalDto, media) => ({
+        chatId: finalDto.chatId,
+        body: finalDto.caption || finalDto.filename || '',
+        type: 'document',
+        quotedMessageId: finalDto.quotedMessageId,
+        metadata: {
+          media: { mimetype: finalDto.mimetype, filename: finalDto.filename, data: media.data },
+        },
+      }),
+      (d: SendMediaMessageDto) => this.buildMediaInput(d),
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.sendDocumentMessage(finalDto.chatId, media);
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.sendDocumentMessage(finalDto.chatId, media),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'document', message, finalDto, error);
     }
@@ -389,26 +591,29 @@ export class MessageSendService {
       quotedMessageId?: string;
     },
   ): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'location', dto);
-    const engine = this.getEngine(sessionId);
-
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: `📍 ${finalDto.description || 'Location'}`,
-      type: 'location',
-      quotedMessageId: finalDto.quotedMessageId,
-    });
+    const { message, finalDto, engine, initiatedDuringMessageSent } = await this.applySendingGate(
+      sessionId,
+      'location',
+      dto,
+      finalDto => ({
+        chatId: finalDto.chatId,
+        body: `📍 ${finalDto.description || 'Location'}`,
+        type: 'location',
+        quotedMessageId: finalDto.quotedMessageId,
+      }),
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.sendLocationMessage(finalDto.chatId, {
-        latitude: finalDto.latitude,
-        longitude: finalDto.longitude,
-        description: finalDto.description,
-        address: finalDto.address,
-        quotedMessageId: finalDto.quotedMessageId,
-      });
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.sendLocationMessage(finalDto.chatId, {
+          latitude: finalDto.latitude,
+          longitude: finalDto.longitude,
+          description: finalDto.description,
+          address: finalDto.address,
+          quotedMessageId: finalDto.quotedMessageId,
+        }),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'location', message, finalDto, error);
     }
@@ -419,24 +624,27 @@ export class MessageSendService {
     sessionId: string,
     dto: { chatId: string; contactName: string; contactNumber: string; quotedMessageId?: string },
   ): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'contact', dto);
-    const engine = this.getEngine(sessionId);
-
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: `📇 ${finalDto.contactName}`,
-      type: 'contact',
-      quotedMessageId: finalDto.quotedMessageId,
-    });
+    const { message, finalDto, engine, initiatedDuringMessageSent } = await this.applySendingGate(
+      sessionId,
+      'contact',
+      dto,
+      finalDto => ({
+        chatId: finalDto.chatId,
+        body: `📇 ${finalDto.contactName}`,
+        type: 'contact',
+        quotedMessageId: finalDto.quotedMessageId,
+      }),
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.sendContactMessage(finalDto.chatId, {
-        name: finalDto.contactName,
-        number: finalDto.contactNumber,
-        quotedMessageId: finalDto.quotedMessageId,
-      });
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.sendContactMessage(finalDto.chatId, {
+          name: finalDto.contactName,
+          number: finalDto.contactNumber,
+          quotedMessageId: finalDto.quotedMessageId,
+        }),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'contact', message, finalDto, error);
     }
@@ -447,26 +655,35 @@ export class MessageSendService {
     sessionId: string,
     dto: { chatId: string; name: string; options: string[]; allowMultipleAnswers?: boolean; quotedMessageId?: string },
   ): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'poll', dto);
-    const engine = this.getEngine(sessionId);
-
-    // Save message as pending BEFORE sending. A poll has no plain-text body, so store the
-    // question — that keeps the message history readable.
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: `📊 ${finalDto.name}`,
-      type: 'poll',
-      quotedMessageId: finalDto.quotedMessageId,
-    });
+    const { message, finalDto, engine, initiatedDuringMessageSent } = await this.applySendingGate(
+      sessionId,
+      'poll',
+      dto,
+      finalDto => ({
+        chatId: finalDto.chatId,
+        body: `📊 ${finalDto.name}`,
+        type: 'poll',
+        metadata: {
+          poll: {
+            name: finalDto.name,
+            options: [...finalDto.options],
+            allowMultipleAnswers: finalDto.allowMultipleAnswers === true,
+          },
+        },
+        quotedMessageId: finalDto.quotedMessageId,
+      }),
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.sendPollMessage(finalDto.chatId, {
-        name: finalDto.name,
-        options: finalDto.options,
-        allowMultipleAnswers: finalDto.allowMultipleAnswers === true,
-        quotedMessageId: finalDto.quotedMessageId,
-      });
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.sendPollMessage(finalDto.chatId, {
+          name: finalDto.name,
+          options: finalDto.options,
+          allowMultipleAnswers: finalDto.allowMultipleAnswers === true,
+          quotedMessageId: finalDto.quotedMessageId,
+        }),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'poll', message, finalDto, error);
     }
@@ -474,23 +691,32 @@ export class MessageSendService {
   }
 
   async sendSticker(sessionId: string, dto: SendMediaMessageDto): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'sticker', dto);
-    const engine = this.getEngine(sessionId);
-    const media = this.buildMediaInput(finalDto);
-
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      type: 'sticker',
-      quotedMessageId: finalDto.quotedMessageId,
-      metadata: {
-        media: { mimetype: finalDto.mimetype, filename: finalDto.filename, data: media.data },
-      },
-    });
+    const {
+      message,
+      finalDto,
+      engine,
+      prepared: media,
+      initiatedDuringMessageSent,
+    } = await this.applySendingGate(
+      sessionId,
+      'sticker',
+      dto,
+      (finalDto, media) => ({
+        chatId: finalDto.chatId,
+        type: 'sticker',
+        quotedMessageId: finalDto.quotedMessageId,
+        metadata: {
+          media: { mimetype: finalDto.mimetype, filename: finalDto.filename, data: media.data },
+        },
+      }),
+      (d: SendMediaMessageDto) => this.buildMediaInput(d),
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.sendStickerMessage(finalDto.chatId, media);
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.sendStickerMessage(finalDto.chatId, media),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'sticker', message, finalDto, error);
     }
@@ -501,29 +727,32 @@ export class MessageSendService {
     sessionId: string,
     dto: { chatId: string; quotedMessageId: string; text: string; mentions?: string[] },
   ): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'reply', dto);
-    const engine = this.getEngine(sessionId);
-
-    // Resolve the quoted message body (best-effort) so the dashboard can render the reply preview.
-    const quotedBody = await this.resolveQuotedBody(sessionId, finalDto.quotedMessageId, finalDto.chatId);
-
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: finalDto.text,
-      type: 'text',
-      metadata: {
-        quotedMessage: { id: finalDto.quotedMessageId, body: quotedBody },
+    const { message, finalDto, engine, initiatedDuringMessageSent } = await this.applySendingGate(
+      sessionId,
+      'reply',
+      dto,
+      async finalDto => {
+        const quotedBody = await this.resolveQuotedBody(sessionId, finalDto.quotedMessageId, finalDto.chatId);
+        return {
+          chatId: finalDto.chatId,
+          body: finalDto.text,
+          type: 'text',
+          metadata: {
+            quotedMessage: { id: finalDto.quotedMessageId, body: quotedBody },
+          },
+        };
       },
-    });
+    );
 
     let result: MessageResult;
     try {
       // Widened only as far as the caller asked, exactly like the send path: a reply with no tags
       // keeps its three-argument shape.
-      result = finalDto.mentions?.length
-        ? await engine.replyToMessage(finalDto.chatId, finalDto.quotedMessageId, finalDto.text, finalDto.mentions)
-        : await engine.replyToMessage(finalDto.chatId, finalDto.quotedMessageId, finalDto.text);
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        finalDto.mentions?.length
+          ? engine.replyToMessage(finalDto.chatId, finalDto.quotedMessageId, finalDto.text, finalDto.mentions)
+          : engine.replyToMessage(finalDto.chatId, finalDto.quotedMessageId, finalDto.text),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'reply', message, finalDto, error);
     }
@@ -534,27 +763,29 @@ export class MessageSendService {
     sessionId: string,
     dto: { chatId: string; messageId: string; buttonId: string; text?: string },
   ): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'click-button', dto);
-    const engine = this.getEngine(sessionId);
-
-    // A click IS a reply to the prompt, so resolve the prompt's body the way reply() does: the
-    // dashboard renders the quote box from this field, and a hardcoded empty string left every
-    // answered prompt showing an empty quote above the choice the user tapped.
-    const promptBody = await this.resolveQuotedBody(sessionId, finalDto.messageId, finalDto.chatId);
-
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.chatId,
-      body: finalDto.text || finalDto.buttonId,
-      type: 'text',
-      metadata: {
-        quotedMessage: { id: finalDto.messageId, body: promptBody },
-        button: { id: finalDto.buttonId, text: finalDto.text },
+    const { message, finalDto, engine, initiatedDuringMessageSent } = await this.applySendingGate(
+      sessionId,
+      'click-button',
+      dto,
+      async finalDto => {
+        const promptBody = await this.resolveQuotedBody(sessionId, finalDto.messageId, finalDto.chatId);
+        return {
+          chatId: finalDto.chatId,
+          body: finalDto.text || finalDto.buttonId,
+          type: 'text',
+          metadata: {
+            quotedMessage: { id: finalDto.messageId, body: promptBody },
+            button: { id: finalDto.buttonId, text: finalDto.text },
+          },
+        };
       },
-    });
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.clickButton(finalDto.chatId, finalDto.messageId, finalDto.buttonId, finalDto.text);
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.clickButton(finalDto.chatId, finalDto.messageId, finalDto.buttonId, finalDto.text),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'click-button', message, finalDto, error);
     }
@@ -567,26 +798,39 @@ export class MessageSendService {
         button: { id: finalDto.buttonId, text: result.body },
       };
     }
-    return this.persistSentState(message, result);
+    return this.persistSentState(
+      message,
+      result,
+      result.body
+        ? { body: result.body, metadata: message.metadata as QueryDeepPartialEntity<Record<string, unknown>> }
+        : undefined,
+    );
   }
 
   async forward(
     sessionId: string,
     dto: { fromChatId: string; toChatId: string; messageId: string },
   ): Promise<MessageResponseDto> {
-    const finalDto = await this.applySendingGate(sessionId, 'forward', dto);
-    const engine = this.getEngine(sessionId);
-
-    // Save message as pending BEFORE sending
-    const message = await this.saveOutgoingMessage(sessionId, {
-      chatId: finalDto.toChatId,
-      body: '[Forwarded]',
-      type: 'forward',
-    });
+    // The row carries what is forwarded: the own-send echo that also carries it loses the insert race to this
+    // row whenever the send path writes the engine id first, so a placeholder stored here stayed for good.
+    const { message, finalDto, engine, initiatedDuringMessageSent } = await this.applySendingGate(
+      sessionId,
+      'forward',
+      dto,
+      async finalDto => ({
+        chatId: finalDto.toChatId,
+        ...((await this.storedForwardContent(sessionId, finalDto.fromChatId, finalDto.messageId)) ?? {
+          body: '[Forwarded]',
+          type: 'forward',
+        }),
+      }),
+    );
 
     let result: MessageResult;
     try {
-      result = await engine.forwardMessage(finalDto.fromChatId, finalDto.toChatId, finalDto.messageId);
+      result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
+        engine.forwardMessage(finalDto.fromChatId, finalDto.toChatId, finalDto.messageId),
+      );
     } catch (error) {
       return this.failSend(sessionId, 'forward', message, finalDto, error);
     }
@@ -639,6 +883,46 @@ export class MessageSendService {
   }
 
   /**
+   * The type, text and media of the message a forward copies, from its row in `fromChatId` (any of the chat's
+   * phone, lid or group forms, as for a quote), or undefined when no such row is stored, it was revoked, or the
+   * read fails. A quote or mention it carried is not copied: the forwarded copy has neither. Media the source row
+   * holds no bytes for is stored as the omitted marker, as the echo and history paths store it, without an archive
+   * pointer that names the source row's file; it never replaces an echo's bytes (see mergeSentMetadata).
+   */
+  private async storedForwardContent(
+    sessionId: string,
+    fromChatId: string,
+    messageId: string,
+  ): Promise<Pick<SaveOutgoingMessageData, 'body' | 'type' | 'metadata'> | undefined> {
+    try {
+      const store = this.lidMappingStore;
+      const expanded = await resolveJidCandidates(
+        fromChatId,
+        store && {
+          resolveLid: lid => store.findPhoneForLid(lid),
+          lidsForPhone: phone => store.findLidsForPhone(phone),
+        },
+      );
+      const source = await this.messageRepository.findOne({
+        where: { sessionId, chatId: In([...new Set([fromChatId, ...expanded])]), waMessageId: messageId },
+      });
+      if (!source || source.type === 'revoked') return undefined;
+      const { media, poll } = (source.metadata ?? {}) as { media?: Record<string, unknown>; poll?: unknown };
+      let copied = typeof media?.data === 'string' && media.data ? media : undefined;
+      if (!copied && MEDIA_MESSAGE_TYPES.has(source.type)) {
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        const { data, archived, ...kept } = media ?? {};
+        copied = { ...OMITTED_MEDIA, ...kept, omitted: true };
+      }
+      const metadata = { ...(copied ? { media: copied } : {}), ...(poll ? { poll } : {}) };
+      return { type: source.type, body: source.body, metadata: Object.keys(metadata).length ? metadata : undefined };
+    } catch (err) {
+      this.logger.warn(`Failed to read forwarded message ${messageId}`, { error: String(err) });
+      return undefined;
+    }
+  }
+
+  /**
    * Save outgoing message to database.
    * When called before sending, creates a record with PENDING status; bulk send reuses this after a
    * successful send (status SENT) so batch messages are persisted like single sends.
@@ -649,57 +933,93 @@ export class MessageSendService {
    * failing, mirroring `persistSentState`: the echo carries only what the engine reported (for a
    * Baileys API send, a media-less marker), so dropping this write would lose the media payload.
    */
-  async saveOutgoingMessage(sessionId: string, data: SaveOutgoingMessageData): Promise<Message> {
-    const session = await this.sessionService.findOne(sessionId);
-    // Resolved here rather than in each sender: reply and click-button build their own
-    // `metadata.quotedMessage` and never reach this branch, so every OTHER quoting sender (media,
-    // location, contact, poll, quoted text) used to persist an id with an empty body and the
-    // dashboard drew a blank quote box above the message.
-    const quotedMessage = data.quotedMessageId
-      ? { id: data.quotedMessageId, body: await this.resolveQuotedBody(sessionId, data.quotedMessageId) }
-      : undefined;
-    const message = this.messageRepository.create({
-      sessionId,
-      // An engine that sent a message but could not read its id back reports an empty id (see the
-      // whatsapp-web.js adapter's `toMessageResult`). Store NULL rather than '': the
-      // (sessionId, waMessageId) unique index is not partial, so a second id-less send in the same
-      // session collides on '' while NULLs stay exempt — and in the bulk path that violation is
-      // swallowed into a warning, losing the row silently. Normalizing at this one chokepoint covers
-      // every caller instead of relying on each to remember.
-      waMessageId: data.waMessageId || undefined,
-      chatId: data.chatId,
-      from: session?.phone || 'me',
-      to: data.chatId,
-      body: data.body,
-      type: data.type,
-      direction: MessageDirection.OUTGOING,
-      timestamp: data.timestamp,
-      status: data.status ?? MessageStatus.PENDING,
-      metadata: quotedMessage ? { ...data.metadata, quotedMessage } : data.metadata,
-    });
-    const saved = await this.messageRepository.save(message).catch(async (err: unknown) => {
-      const waMessageId = message.waMessageId;
-      if (!waMessageId || !isUniqueViolation(err)) throw err;
-      // No `status` here on purpose. The row this collides with is the own-send echo's, inserted
-      // SENT, and the ack path advances it forward-only (ackStatusTransitionFrom). This write only
-      // ever carries PENDING or SENT, so it can never be an upgrade: it is a no-op, or it drags a
-      // DELIVERED/READ row back to SENT when an ack won the race. Leave the delivery state to the
-      // one writer that owns it.
-      const patch: QueryDeepPartialEntity<Message> = {
-        timestamp: message.timestamp,
-      };
-      // Only when this write actually carries metadata worth merging: a text item must not blank
-      // the echo's, and a URL pointer must not replace bytes the engine already downloaded.
-      if (message.metadata && !isUrlPointerMetadata(message.metadata)) {
-        patch.metadata = message.metadata as QueryDeepPartialEntity<Record<string, unknown>>;
-      }
-      await this.messageRepository.update({ sessionId, waMessageId }, patch);
-      const surviving = await this.messageRepository.findOne({ where: { sessionId, waMessageId } });
-      if (!surviving) throw err;
-      return surviving;
-    });
-    this.emitPersisted(sessionId, saved);
-    return saved;
+  async saveOutgoingMessage(
+    sessionId: string,
+    data: SaveOutgoingMessageData,
+    lifetime?: SessionWriteScope,
+    onSessionConfig?: (config: unknown) => void,
+  ): Promise<Message> {
+    const scope =
+      lifetime ?? captureSessionWrites(this.messageRepository.manager?.connection ?? this.messageRepository, sessionId);
+    try {
+      const session = await this.sessionService.findOne(sessionId);
+      onSessionConfig?.(session?.config);
+      // Resolved here rather than in each sender: reply and click-button build their own
+      // `metadata.quotedMessage` and never reach this branch, so every OTHER quoting sender (media,
+      // location, contact, poll, quoted text) used to persist an id with an empty body and the
+      // dashboard drew a blank quote box above the message.
+      const quotedMessage = data.quotedMessageId
+        ? { id: data.quotedMessageId, body: await this.resolveQuotedBody(sessionId, data.quotedMessageId) }
+        : undefined;
+      const message = this.messageRepository.create({
+        sessionId,
+        // An engine that sent a message but could not read its id back reports an empty id (see the
+        // whatsapp-web.js adapter's `toMessageResult`). Store NULL rather than '': the
+        // (sessionId, waMessageId) unique index is not partial, so a second id-less send in the same
+        // session collides on '' while NULLs stay exempt — and in the bulk path that violation is
+        // swallowed into a warning, losing the row silently. Normalizing at this one chokepoint covers
+        // every caller instead of relying on each to remember.
+        waMessageId: data.waMessageId || undefined,
+        chatId: data.chatId,
+        // The account's JID, the form the engines' own-send echo stores for the same message; 'me' only while the
+        // session has no number to name it by.
+        from: session?.phone ? `${session.phone}@c.us` : 'me',
+        to: data.chatId,
+        body: data.body,
+        type: data.type,
+        direction: MessageDirection.OUTGOING,
+        timestamp: data.timestamp,
+        status: data.status ?? MessageStatus.PENDING,
+        metadata: quotedMessage ? { ...data.metadata, quotedMessage } : data.metadata,
+      });
+      // No transaction of its own: the unique violation handled below is routine (the own-send echo wins the
+      // race), and on SQLite's single shared connection its rollback would discard what other callers wrote
+      // while it was open, after they were told it was stored.
+      const saved = await scope
+        .write(() => this.messageRepository.save(message, { transaction: false }))
+        .catch(async (err: unknown) => {
+          const waMessageId = message.waMessageId;
+          if (!waMessageId || !isUniqueViolation(err)) throw err;
+          // No `status` here on purpose. The row this collides with is the own-send echo's, inserted
+          // SENT, and the ack path advances it forward-only (ackStatusTransitionFrom). This write only
+          // ever carries PENDING or SENT, so it can never be an upgrade: it is a no-op, or it drags a
+          // DELIVERED/READ row back to SENT when an ack won the race. Leave the delivery state to the
+          // one writer that owns it.
+          const patch: QueryDeepPartialEntity<Message> = {
+            timestamp: message.timestamp,
+          };
+          // Only when this write actually carries metadata worth merging: a text item must not blank
+          // the echo's, and a URL pointer must not replace bytes the engine already downloaded.
+          const metadata = message.metadata;
+          if (metadata && !isUrlPointerMetadata(metadata)) {
+            try {
+              await updateMessageMetadata(this.messageRepository, { sessionId, waMessageId }, current =>
+                mergeSentMetadata(current, metadata),
+              );
+            } catch (error) {
+              if (message.status !== MessageStatus.SENT) throw error;
+              this.logger.warn(`Merging sent metadata onto the echo row failed (id=${waMessageId})`, {
+                error: error instanceof Error ? error.message : String(error),
+              });
+              // The bulk engine has already sent this item. Keep its media in an id-less SENT row
+              // when the echo cannot accept it, instead of losing the only payload-bearing copy.
+              return scope.write(() =>
+                this.messageRepository.save(this.messageRepository.create({ ...message, waMessageId: undefined }), {
+                  transaction: false,
+                }),
+              );
+            }
+          }
+          if (message.timestamp !== undefined) await this.messageRepository.update({ sessionId, waMessageId }, patch);
+          const surviving = await this.messageRepository.findOne({ where: { sessionId, waMessageId } });
+          if (!surviving) throw err;
+          return surviving;
+        });
+      this.emitPersisted(sessionId, saved);
+      return saved;
+    } finally {
+      if (!lifetime) scope.close();
+    }
   }
 
   // Fire-and-forget: a plugin handler must never break the send path. The built-in FTS search provider
@@ -710,9 +1030,11 @@ export class MessageSendService {
   // (PENDING → SENT/FAILED), and fire-and-forget execution must still see the state at emission time.
   //
   // Outbound archiving rides the same chokepoint rather than a call at each of the four persist
-  // sites: every terminal state of an outbound row passes here. Gated on SENT because a PENDING row
-  // may still be deleted by the dedup merge or rewritten by the pending reaper, and a FAILED one has
-  // had its payload stripped — archiving either would strand a file the row never points at.
+  // sites: every terminal state of an outbound row passes here. Gated on SENT/DELIVERED/READ
+  // because a PENDING row may still be deleted by the dedup merge or rewritten by the pending
+  // reaper, and a FAILED one has had its payload stripped; archiving either would strand a file
+  // the row never points at, whereas an echo row merged after a fast ack may already be DELIVERED
+  // or READ.
   //
   // Hook emissions keep `source: 'MessageService'` — the string is part of the observable hook
   // contract plugins may filter on, so the send seam must not change it.
@@ -720,7 +1042,7 @@ export class MessageSendService {
     void this.hookManager
       .execute('message:persisted', { sessionId, message: { ...message } }, { sessionId, source: 'MessageService' })
       .catch(() => undefined);
-    if (message.status === MessageStatus.SENT && this.archiveOutboundEnabled) {
+    if (ARCHIVABLE_OUTBOUND_STATUSES.has(message.status) && this.archiveOutboundEnabled) {
       void this.chatMediaArchive?.archive(message).catch(() => undefined);
     }
   }
@@ -741,7 +1063,14 @@ export class MessageSendService {
       delete media.data;
     }
     message.status = MessageStatus.FAILED;
-    await this.messageRepository.save(message);
+    const result = await this.messageRepository.update(
+      { id: message.id, sessionId: message.sessionId },
+      {
+        status: MessageStatus.FAILED,
+        metadata: message.metadata as QueryDeepPartialEntity<Record<string, unknown>>,
+      },
+    );
+    if (!result.affected) return;
     // Reconcile the earlier PENDING emission (#906): a provider must see the terminal FAILED state.
     this.emitPersisted(message.sessionId, message);
   }
@@ -752,7 +1081,15 @@ export class MessageSendService {
    * DB fault would otherwise mark a delivered message permanently FAILED and (for text) fire
    * `message:failed`. Log and return success instead.
    */
-  private async persistSentState(message: Message, result: MessageResult): Promise<MessageResponseDto> {
+  private async persistSentState(
+    message: Message,
+    result: MessageResult,
+    // Columns a sender changed in memory after its PENDING insert. The write below is an UPDATE of
+    // fixed columns, so anything not listed here (the resolved button label, for one) is never stored.
+    // `metadata` is listed only when it changed: the insert already stored it, and a base64 media
+    // payload inside it would otherwise be written a second time on every send.
+    changed: Pick<QueryDeepPartialEntity<Message>, 'body' | 'metadata'> = {},
+  ): Promise<MessageResponseDto> {
     // A send whose engine couldn't read the sent message's id back reports an empty id — a forward that
     // can't recover the copy, or a WhatsApp Web build that renamed the id field out from under the
     // engine. Leave waMessageId unset (NULL) so no ack mis-matches it.
@@ -762,8 +1099,33 @@ export class MessageSendService {
     if (result.id) message.waMessageId = result.id;
     message.status = MessageStatus.SENT;
     message.timestamp = result.timestamp;
+    // Set when the row was no longer PENDING at the first write: the pending reaper failed it while the engine answered.
+    // The reaper can also fail it later, while the echo merge below is tried; the recovery there covers both.
+    let reaped = false;
     try {
-      await this.messageRepository.save(message);
+      // No transaction of its own, for the reason given at the first save of this message.
+      const sent: QueryDeepPartialEntity<Message> = {
+        ...changed,
+        waMessageId: message.waMessageId,
+        status: message.status,
+        timestamp: message.timestamp,
+      };
+      // Guarded on the row still being PENDING, so the common write carries no metadata. A row the pending
+      // reaper failed while the engine was still answering has lost its media payload and gained a marker:
+      // it is written again, unguarded, with the metadata the insert stored. No row at all means the
+      // session was deleted under this send.
+      let updated = await this.messageRepository.update(
+        { id: message.id, sessionId: message.sessionId, status: MessageStatus.PENDING },
+        sent,
+      );
+      if (!updated.affected) {
+        reaped = true;
+        updated = await this.messageRepository.update(
+          { id: message.id, sessionId: message.sessionId },
+          { ...sent, metadata: message.metadata as QueryDeepPartialEntity<Record<string, unknown>> },
+        );
+      }
+      if (!updated.affected) return { messageId: result.id, timestamp: result.timestamp };
       // Reconcile the earlier PENDING emission with the finalized row (#906).
       this.emitPersisted(message.sessionId, message);
     } catch (persistError) {
@@ -784,8 +1146,52 @@ export class MessageSendService {
         // first has advanced it further. Writing SENT here would undo that. See the sibling merge
         // in saveOutgoingMessage.
         const patch: QueryDeepPartialEntity<Message> = { timestamp: result.timestamp };
-        if (message.metadata && !isUrlPointerMetadata(message.metadata)) {
-          patch.metadata = message.metadata as QueryDeepPartialEntity<Record<string, unknown>>;
+        const metadata = message.metadata;
+        let metadataMerged = true;
+        if (metadata && !isUrlPointerMetadata(metadata)) {
+          await updateMessageMetadata(
+            this.messageRepository,
+            { sessionId: message.sessionId, waMessageId: result.id },
+            current => mergeSentMetadata(current, metadata),
+          ).catch(err => {
+            metadataMerged = false;
+            this.logger.warn(`Merging media onto the echo-persisted row failed (id=${result.id})`, {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+        if (!metadataMerged) {
+          // Keep the payload-bearing row when the echo merge fails. Mark it SENT without the
+          // conflicting engine id so the pending reaper cannot strip successfully sent media. This is the
+          // row that survives, so it carries what the send resolved too (a clicked button's label). A row the
+          // reaper failed first, before the first write above or while the merge was tried, is FAILED and
+          // lost its payload: the write guarded on PENDING then matches nothing, and the row is marked SENT
+          // from the copy this send still holds instead.
+          const keep = (status: MessageStatus, payload: QueryDeepPartialEntity<Message>) =>
+            this.messageRepository.update({ id: message.id, status }, payload).catch(err => {
+              this.logger.warn(`Preserving the sent media row failed (id=${message.id})`, {
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return undefined;
+            });
+          const kept = reaped
+            ? undefined
+            : await keep(MessageStatus.PENDING, {
+                status: MessageStatus.SENT,
+                timestamp: result.timestamp,
+                ...changed,
+              });
+          if (reaped || kept?.affected === 0) {
+            await keep(MessageStatus.FAILED, {
+              status: MessageStatus.SENT,
+              timestamp: result.timestamp,
+              ...changed,
+              metadata: message.metadata as QueryDeepPartialEntity<Record<string, unknown>>,
+            });
+          }
+          const retained = await this.messageRepository.findOne({ where: { id: message.id } }).catch(() => null);
+          if (retained) this.emitPersisted(message.sessionId, retained);
+          return { messageId: result.id, timestamp: result.timestamp };
         }
         await this.messageRepository
           .update({ sessionId: message.sessionId, waMessageId: result.id }, patch)
@@ -840,56 +1246,49 @@ export class MessageSendService {
       const maxMs = simulateTypingMaxMs;
       const planned = Math.min(maxMs, 500 + text.length * 45);
       const jittered = Math.round(planned * (0.85 + Math.random() * 0.3)); // ±15% so it isn't metronomic
-      await new Promise(resolve => setTimeout(resolve, jittered));
+      await new Promise(resolve => setTimeout(resolve, Math.min(maxMs, jittered)));
     } catch (error) {
       this.logger.warn(`simulateTyping skipped: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  /**
-   * Map a blocked outbound media fetch (SSRF guard) to an HTTP 400 so a
-   * caller-supplied internal/unsafe URL returns a client error instead of a 500.
-   * The raw guard message names the resolved internal IP (a recon/DNS-rebind oracle), so return a
-   * generic message to the client and keep the detail in the server log only. Others pass through.
-   */
-  private toClientFacingError(error: unknown): unknown {
-    if (error instanceof SsrfBlockedError) {
-      this.logger.warn(`Outbound media fetch blocked by SSRF guard: ${error.message}`);
-      return new BadRequestException(SSRF_BLOCKED_CLIENT_MESSAGE);
-    }
-    return error;
-  }
-
   private buildMediaInput(dto: SendMediaMessageDto): MediaInput {
-    const base64 = stripBase64DataUri(dto.base64);
-    if (!dto.url && !base64) {
-      throw new BadRequestException('Either url or base64 must be provided');
-    }
-    // The DTO checks this too, but a plugin send and a message:sending rewrite reach here without it,
-    // and both engines decode anything that is not an http(s) URL as base64.
-    if (!base64 && !isMediaUrl(dto.url)) {
-      throw new BadRequestException(MEDIA_URL_MESSAGE);
-    }
-
-    if (base64 && !dto.mimetype) {
-      throw new BadRequestException('mimetype is required when using base64 data');
-    }
-
-    // Bound an outbound base64 payload to the same byte cap as URL/inbound media, before it is
-    // persisted or handed to the engine. URL media is already capped while streaming.
-    assertBase64WithinMediaCap(base64);
-
+    const { mimetype, data } = resolveMediaBody(dto, {
+      fallbackMimetype: 'application/octet-stream',
+      requireMimetypeForBase64: true,
+      checkUrl: true,
+    });
     return {
-      mimetype: dto.mimetype || 'application/octet-stream',
-      // base64 wins over url when both are present: it is the explicit local payload, and a stale
-      // `url` (e.g. a Swagger/example default left in the body) must not be fetched in its place.
-      // Aligns the send selection with the base64-first persisted metadata and the url field's check,
-      // which is skipped only when base64 holds data after its data-URI prefix is stripped (#670).
-      data: base64 || dto.url!,
+      mimetype,
+      data,
       filename: dto.filename,
       caption: dto.caption,
       mentions: dto.mentions,
       quotedMessageId: dto.quotedMessageId,
     };
+  }
+
+  /**
+   * The custom preview the engine is handed. Its image is checked here, before the PENDING row, as a
+   * media body is: base64 loses a data: prefix and wins over a URL, an oversized one is a 413, and a URL
+   * that is not http(s) is a 400. The MCP tool reaches this without the ValidationPipe, so the DTO's
+   * rules alone would not hold there.
+   */
+  private buildCustomPreview(preview: SendTextMessageDto['customLinkPreview']): CustomLinkPreview | undefined {
+    if (!preview) return undefined;
+    const { thumbnailUrl, thumbnailBase64, ...metadata } = preview;
+    const base64 = stripBase64DataUri(thumbnailBase64);
+    if (base64) {
+      assertBase64WithinMediaCap(base64, LINK_PREVIEW_THUMBNAIL_MAX_BYTES);
+      return { ...metadata, thumbnailBase64: base64 };
+    }
+    // A null passes the DTO's @IsOptional, so it means absent here too.
+    if (thumbnailUrl != null) {
+      if (!isMediaUrl(thumbnailUrl)) {
+        throw new BadRequestException(`customLinkPreview.thumbnailUrl: ${MEDIA_URL_MESSAGE}`);
+      }
+      return { ...metadata, thumbnailUrl };
+    }
+    return metadata;
   }
 }

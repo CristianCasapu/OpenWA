@@ -36,7 +36,10 @@
     "hoursAgo_other": "Há {{count}} horas",
     "hoursAgo_many": "Há {{count}} horas",
     "optional": "opcional",
+    "fieldTooLong": "Limite de {{max}} caracteres (agora {{count}}).",
     "language": "Idioma",
+    "changeLanguage": "Mudar idioma",
+    "joinedName": "{{first}}, {{second}}",
     "back": "Voltar",
     "next": "Próximo",
     "previous": "Anterior",
@@ -48,21 +51,20 @@
     "unknownError": "Erro desconhecido",
     "showApiKey": "Mostrar chave API",
     "hideApiKey": "Ocultar chave API",
-    "retry": "Tentar novamente"
+    "retry": "Tentar novamente",
+    "copyFailed": "Não foi possível copiar para a área de transferência"
   },
   "theme": {
     "light": "Claro",
     "dark": "Escuro",
     "system": "Sistema",
-    "label": "Tema: {{value}}",
-    "appearance": "Aparência",
-    "mode": "Modo",
     "toggleTo": "Mudar para {{value}}"
   },
   "nav": {
     "dashboard": "Painel",
     "sessions": "Sessões",
     "chats": "Chats",
+    "numberChecker": "Verificador de números",
     "webhooks": "Webhooks",
     "apiKeys": "Chaves API",
     "messageTester": "Testador de mensagens",
@@ -72,8 +74,10 @@
     "templates": "Modelos"
   },
   "chats": {
+    "edited": "Editado",
     "media": {
       "location": "Localização",
+      "contact": "Contato",
       "call": "Chamada",
       "callMissed": "Chamada perdida",
       "callVideo": "Chamada de vídeo",
@@ -81,7 +85,6 @@
       "omitted": "Mídia",
       "image": "Imagem"
     },
-    "subtitle": "Envie e responda mensagens do WhatsApp em tempo real",
     "noSessionsTitle": "Nenhuma sessão conectada",
     "noSessionsDesc": "Conecte primeiro uma sessão do WhatsApp no menu <1>Sessões</1> para usar o chat.",
     "sessionLabel": "Sessão do WhatsApp",
@@ -90,12 +93,17 @@
     "loadingChats": "Carregando chats...",
     "empty": "Sem chats",
     "noMessageYet": "Ainda sem mensagens",
+    "draftLabel": "Rascunho:",
     "unreadBadge": "{{count}} mensagem não lida",
     "unreadBadge_other": "{{count}} mensagens não lidas",
     "unreadBadge_many": "{{count}} mensagens não lidas",
+    "markedUnread": "Marcado como não lido",
     "loadingMessages": "Carregando mensagens...",
     "loadingOlderMessages": "Carregando mensagens anteriores...",
     "loadOlderMessagesError": "Não foi possível carregar mensagens anteriores. Role para cima para tentar novamente.",
+    "loadOlderMessagesRetryHint": "Role para cima para tentar novamente.",
+    "refreshMessagesError": "Não foi possível atualizar as mensagens. Toque para tentar novamente.",
+    "refreshMessagesRetryHint": "Toque para tentar novamente.",
     "noMessagesInChat": "Ainda não há mensagens. Envie a primeira para começar!",
     "downloadDocument": "Baixar documento",
     "actions": {
@@ -124,7 +132,6 @@
       "unknownType": "Tipo desconhecido"
     },
     "you": "Você",
-    "youPrefix": "Você: ",
     "yesterday": "Ontem",
     "attachTitle": "Enviar arquivo / imagem",
     "emojiTitle": "Escolher emoji",
@@ -171,6 +178,16 @@
       "backgroundColor": "Cor de fundo",
       "font": "Fonte",
       "fontDefault": "Padrão",
+      "fonts": {
+        "system": "Sistema",
+        "systemText": "Texto do sistema",
+        "script": "Manuscrita",
+        "bold": "Negrito",
+        "morningBreeze": "Morning Breeze",
+        "calistoga": "Calistoga",
+        "exo2": "Exo 2",
+        "courierPrime": "Courier Prime"
+      },
       "orLabel": "ou",
       "post": "Publicar",
       "posted": "Status publicado",
@@ -194,7 +211,8 @@
       "delete": "Erro ao excluir a mensagem",
       "clickButton": "Erro ao clicar no botão",
       "fileTooLarge": "O arquivo é muito grande (máx. 18 MB)",
-      "searchHitSessionNotReady": "A sessão desta mensagem não está conectada"
+      "searchHitSessionNotReady": "A sessão desta mensagem não está conectada",
+      "searchHitChatNotListed": "Não foi possível encontrar a conversa desta mensagem na lista"
     },
     "loadMessagesError": "Não foi possível carregar as mensagens. Verifique os registros do servidor.",
     "messageStatus": {
@@ -203,6 +221,163 @@
       "delivered": "Entregue",
       "read": "Lido",
       "failed": "Falhou"
+    },
+    "today": "Hoje",
+    "switchSession": "Trocar sessão",
+    "searchMessages": "Pesquisar mensagens",
+    "clearSearch": "Limpar pesquisa",
+    "filters": {
+      "label": "Filtrar chats",
+      "all": "Todas",
+      "unread": "Não lidas",
+      "direct": "Conversas 1:1",
+      "groups": "Grupos",
+      "unknown": "Desconhecidos"
+    },
+    "noFilterResults": "Nenhuma conversa corresponde a este filtro",
+    "contactInfo": "Dados do contato",
+    "moreActions": "Mais ações",
+    "copyChatId": "Copiar ID da conversa",
+    "chatIdCopied": "ID da conversa copiado",
+    "closeChat": "Fechar conversa",
+    "phone": "Número de telefone",
+    "chatId": "ID da conversa",
+    "newChat": {
+      "title": "Nova conversa",
+      "searchPlaceholder": "Buscar nome ou número com código do país",
+      "startWithNumber": "Iniciar conversa com {{number}}",
+      "contacts": "Contatos",
+      "noContacts": "Nenhum contato encontrado",
+      "loadingContacts": "Carregando contatos...",
+      "contactsError": "Não foi possível carregar os contatos",
+      "checking": "Verificando número...",
+      "notOnWhatsApp": "{{number}} não está registrado no WhatsApp",
+      "checkFailed": "Não foi possível verificar o número",
+      "numberHint": "Digite os números com o código do país, ex.: +55 11 91234-5678"
+    },
+    "newGroup": {
+      "title": "Novo grupo",
+      "namePlaceholder": "Nome do grupo",
+      "participantsPlaceholder": "Buscar participantes ou digitar um número",
+      "addNumber": "Adicionar {{number}}",
+      "selected": "{{count}} selecionados",
+      "create": "Criar grupo",
+      "created": "Grupo \"{{name}}\" criado",
+      "createFailed": "Não foi possível criar o grupo",
+      "removeParticipant": "Remover {{name}}"
+    },
+    "sessionPicker": {
+      "searchPlaceholder": "Pesquisar sessões...",
+      "noMatch": "Nenhuma sessão corresponde",
+      "addTitle": "Vincular outro número",
+      "addHint": "Crie uma sessão e vincule-a com um código QR"
+    },
+    "group": {
+      "info": "Dados do grupo",
+      "leave": "Sair do grupo",
+      "leaveConfirm": "Sair do grupo \"{{name}}\"?",
+      "left": "Você saiu de \"{{name}}\"",
+      "leaveFailed": "Não foi possível sair do grupo",
+      "editTitle": "Editar grupo",
+      "tabInfo": "Info",
+      "tabParticipants": "Participantes",
+      "managedBy": "Gerenciado via {{session}}",
+      "notAdmin": "Sem permissão de admin via {{session}}",
+      "name": "Nome do grupo",
+      "picture": "Foto do grupo",
+      "pictureHint": "Clique neste campo para escolher uma nova foto do grupo.",
+      "readOnlyHint": "Somente admins do grupo podem alterá-lo.",
+      "description": "Descrição",
+      "descriptionPlaceholder": "Descrição do grupo (opcional)",
+      "save": "Salvar alterações",
+      "saved": "Grupo atualizado",
+      "saveFailed": "Não foi possível salvar o grupo",
+      "loadFailed": "Não foi possível carregar os dados do grupo",
+      "participantCount": "Participantes: {{count}}",
+      "admin": "Admin",
+      "owner": "Criador",
+      "makeAdmin": "Tornar admin",
+      "removeAdmin": "Remover admin",
+      "remove": "Remover",
+      "removeConfirm": "Remover {{name}} do grupo?",
+      "add": "Adicionar",
+      "addPlaceholder": "Adicione um número com código do país",
+      "memberActionFailed": "A ação falhou",
+      "leaveWarning": "Você deixará de receber as mensagens do grupo, e só um admin poderá adicioná-lo de novo."
+    },
+    "rowActions": {
+      "actionsFor": "Ações para {{name}}",
+      "markUnread": "Marcar como não lida",
+      "markUnreadFailed": "Não foi possível marcar a conversa como não lida",
+      "clear": "Limpar conversa",
+      "clearConfirm": "Apagar todas as mensagens da conversa com {{name}}?",
+      "clearWarning": "A conversa continua na lista. O gateway também apaga a cópia salva das mensagens, com as mídias; exporte o histórico antes se precisar dele.",
+      "cleared": "Conversa com {{name}} limpa",
+      "clearFailed": "Não foi possível limpar a conversa",
+      "delete": "Apagar conversa",
+      "deleteConfirm": "Apagar a conversa com {{name}}?",
+      "deleteWarning": "A conversa sai da lista, e o gateway apaga a cópia salva das mensagens, com as mídias.",
+      "deleted": "Conversa com {{name}} apagada",
+      "deleteFailed": "Não foi possível apagar a conversa",
+      "saveContact": "Salvar contato",
+      "renameContact": "Renomear contato",
+      "firstName": "Nome",
+      "lastName": "Sobrenome (opcional)",
+      "contactSaved": "Contato salvo",
+      "contactSaveFailed": "Não foi possível salvar o contato",
+      "pin": "Fixar conversa",
+      "unpin": "Desafixar conversa",
+      "pinFailed": "Não foi possível fixar a conversa. O WhatsApp permite no máximo três conversas fixadas.",
+      "unpinFailed": "Não foi possível desafixar a conversa",
+      "pinnedLabel": "Fixada",
+      "mute": "Silenciar notificações",
+      "unmute": "Reativar notificações",
+      "mutedLabel": "Silenciada",
+      "muteTitle": "Silenciar \"{{name}}\"",
+      "muteHint": "Os outros participantes não sabem que você silenciou a conversa. Você ainda é notificado quando for mencionado.",
+      "muteFailed": "Não foi possível alterar as notificações",
+      "archive": "Arquivar conversa",
+      "unarchive": "Desarquivar conversa",
+      "archived": "Conversa arquivada",
+      "unarchived": "Conversa desarquivada",
+      "archiveFailed": "Não foi possível alterar o arquivo",
+      "archivedEntry": "Arquivadas",
+      "archivedTitle": "Conversas arquivadas",
+      "archiveEmpty": "Nenhuma conversa arquivada",
+      "declined": "O WhatsApp recusou a alteração.",
+      "block": "Bloquear contato",
+      "unblock": "Desbloquear contato",
+      "blockConfirm": "Bloquear {{name}}?",
+      "blockWarning": "Contatos bloqueados não podem mais ligar nem enviar mensagens para você.",
+      "blocked": "{{name}} bloqueado",
+      "unblocked": "{{name}} desbloqueado",
+      "blockFailed": "Não foi possível alterar o bloqueio",
+      "muteFor": {
+        "8h": "8 horas",
+        "1w": "1 semana",
+        "always": "Sempre"
+      },
+      "saveContactUnavailable": "Precisa de um número de telefone conhecido: esta conversa tem só um ID de privacidade (@lid)."
+    },
+    "slash": {
+      "title": "Respostas rápidas",
+      "hint": "Enter insere o modelo destacado. Envie quando estiver pronto.",
+      "placeholder": "Mensagem ou /modelo…",
+      "empty": "Nenhum modelo corresponde",
+      "needsVars": "Preencha as variáveis do modelo antes de enviar.",
+      "loading": "Carregando modelos… Enter aguarda o carregamento.",
+      "loadError": "Não foi possível carregar os modelos",
+      "close": "Fechar a lista de modelos",
+      "more": "Há mais modelos que correspondem. Continue digitando para reduzir a lista."
+    },
+    "roomSearch": {
+      "title": "Pesquisar mensagens",
+      "placeholder": "Pesquisar",
+      "date": "Ir para a data",
+      "clearDate": "Limpar data",
+      "noDateHits": "Nenhuma mensagem carregada nesse dia",
+      "notLoaded": "É anterior às mensagens carregadas neste chat. Role para cima no chat para carregar mensagens anteriores.",
+      "open": "Pesquisar no chat"
     }
   },
   "errorBoundary": {
@@ -268,9 +443,7 @@
   },
   "sessionStatus": {
     "created": "Nova",
-    "idle": "Inativa",
     "initializing": "Iniciando...",
-    "connecting": "Conectando...",
     "qr_ready": "Escanear QR",
     "ready": "Conectada",
     "disconnected": "Desconectada",
@@ -292,7 +465,8 @@
     },
     "empty": {
       "title": "Nenhuma sessão encontrada",
-      "description": "Crie uma nova sessão para começar"
+      "description": "Crie uma nova sessão para começar",
+      "filtered": "Nenhuma sessão corresponde à pesquisa ou ao filtro de status."
     },
     "create": {
       "title": "Criar nova sessão",
@@ -352,7 +526,7 @@
       "configured": "{{host}} ({{type}})",
       "noProxy": "Nenhum proxy configurado",
       "hasCredentials": "As credenciais estão armazenadas, mas não são exibidas. Digite uma URL completa para alterá-las.",
-      "hint": "As alterações se aplicam no próximo início da sessão, não a uma conexão em andamento. O proxy precisa ser real e acessível: um valor inacessível bloqueia a entrega do QR code e o início retorna 504.",
+      "hint": "As alterações se aplicam no próximo início da sessão, não a uma conexão em andamento. O proxy precisa ser real e acessível: um valor inacessível bloqueia a entrega do QR code. No whatsapp-web.js o início retorna 504; no Baileys o início é concluído e a sessão continua tentando reconectar.",
       "createHint": "Necessário apenas quando sua rede não consegue acessar o WhatsApp diretamente. Precisa ser um proxy real e acessível.",
       "invalidUrl": "Digite uma URL de proxy http, https, socks4 ou socks5 válida.",
       "saveSuccessTitle": "Proxy salvo",
@@ -437,6 +611,8 @@
       "reachout_timelock": "Novas conversas bloqueadas",
       "tos_block": "Bloqueado pelo WhatsApp",
       "proxy_block": "Conexão bloqueada",
+      "passkey_required": "Chave de acesso necessária",
+      "passkey_required_note": "O WhatsApp pediu uma chave de acesso para concluir a conexão deste dispositivo. O OpenWA não consegue responder a esse pedido, então tentar de novo com um código novo não concluirá a conexão.",
       "until": "até {{date}}"
     }
   },
@@ -451,16 +627,20 @@
     "selectSession": "Selecionar sessão...",
     "session": "Sessão",
     "events": "Eventos",
+    "noEvents": "Selecione pelo menos um evento.",
+    "urlInvalid": "Use um endereço completo com http:// ou https://, por exemplo https://example.com/webhook.",
     "available": "Eventos disponíveis",
     "saveChanges": "Salvar alterações",
     "filters": {
       "title": "Filtros (opcional)",
       "hint": "Disparar somente quando todas as condições forem atendidas. Aplica-se a eventos de mensagens.",
+      "incomplete": "Informe um valor para cada condição de filtro e use no máximo 20 condições, 100 valores por condição, 128 caracteres por ID e 1000 caracteres de texto.",
       "badge": "{{count}} filtro",
       "badge_other": "{{count}} filtros",
       "badge_many": "{{count}} filtros",
       "addCondition": "Adicionar condição",
       "removeCondition": "Remover condição",
+      "removeValue": "Remover {{value}}",
       "caseSensitive": "Diferenciar maiúsculas",
       "contactPlaceholder": "Número ou ID do WhatsApp...",
       "textPlaceholder": "Texto a pesquisar...",
@@ -490,11 +670,9 @@
       "valueLabel": "Valor do filtro"
     },
     "columns": {
-      "url": "URL",
       "events": "Eventos",
       "session": "Sessão",
-      "status": "Status",
-      "actions": "Ações"
+      "status": "Status"
     },
     "empty": {
       "title": "Nenhum webhook configurado",
@@ -512,6 +690,7 @@
       "updateFailed": "Erro ao atualizar o webhook: {{message}}",
       "testOk": "Teste de webhook bem-sucedido. Status: {{status}}",
       "testFailed": "Teste de webhook falhou: {{message}}",
+      "testStatus": "o receptor respondeu HTTP {{status}}",
       "testError": "Erro ao testar o webhook: {{message}}"
     },
     "actions": {
@@ -523,6 +702,7 @@
       "message.received": "Quando uma mensagem é recebida",
       "message.sent": "Quando uma mensagem é enviada",
       "message.ack": "Quando o status de entrega ou leitura de uma mensagem muda",
+      "message.receipt": "Cada destinatário que recebe, lê ou reproduz uma mensagem de grupo ou status que você enviou (somente Baileys; não incluído em *)",
       "message.failed": "Quando a entrega de uma mensagem enviada falha",
       "message.revoked": "Quando uma mensagem é apagada para todos",
       "message.reaction": "Quando uma reação é adicionada, alterada ou removida",
@@ -534,16 +714,45 @@
       "session.reconnect_loop": "Quando uma sessão continua sem conseguir se reconectar",
       "session.restriction": "Quando o WhatsApp restringe a conta ou remove uma restrição",
       "presence.update": "Quando um chat inscrito fica online, digita ou fica offline",
+      "event.response": "Quando um convidado responde a um evento do WhatsApp (vai, não vai, talvez) (somente Baileys)",
+      "poll.vote": "Quando alguém marca ou desmarca opções de uma enquete",
       "group.join": "Quando participantes entram em um grupo ou são adicionados",
       "group.leave": "Quando participantes saem de um grupo ou são removidos",
       "group.update": "Quando o nome, a descrição ou as configurações de um grupo mudam",
       "group.join_request": "Quando alguém pede para entrar em um grupo administrado por esta sessão",
       "call.received": "Quando uma chamada recebida começa a tocar",
-      "call.accepted": "Quando uma chamada é atendida",
-      "call.rejected": "Quando uma chamada é recusada",
-      "call.missed": "Quando uma chamada não é atendida",
+      "call.accepted": "Quando uma chamada é atendida (somente Baileys)",
+      "call.rejected": "Quando uma chamada é recusada (somente Baileys)",
+      "call.missed": "Quando uma chamada não é atendida (somente Baileys)",
       "status.received": "Quando um contato publica um status",
-      "all": "Todos os eventos"
+      "all": "Todos os eventos, exceto message.receipt, que precisa ser indicado explicitamente"
+    },
+    "auth": {
+      "title": "Autenticação de entrega",
+      "hint": "Opcional. Os valores salvos nunca mais são exibidos.",
+      "editHint": "O segredo e os cabeçalhos salvos nunca são exibidos. Deixe esta seção inalterada para mantê-los.",
+      "secret": "Segredo de assinatura",
+      "secretHint": "De 16 a 255 caracteres. Cada entrega leva uma assinatura HMAC-SHA256 no cabeçalho X-OpenWA-Signature.",
+      "secretKeepPlaceholder": "Deixe em branco para manter o segredo atual",
+      "generateSecret": "Gerar",
+      "copySecret": "Copiar",
+      "secretCopied": "Segredo de assinatura copiado",
+      "removeSecret": "Parar de assinar as entregas (remover o segredo)",
+      "headers": "Cabeçalhos personalizados",
+      "headerName": "Nome do cabeçalho",
+      "headerValue": "Valor do cabeçalho",
+      "addHeader": "Adicionar cabeçalho",
+      "removeHeader": "Remover cabeçalho",
+      "replaceHeaders": "Substituir os cabeçalhos personalizados",
+      "replaceHint": "Estas linhas substituem todos os cabeçalhos salvos. Sem linhas, os cabeçalhos salvos são removidos.",
+      "errors": {
+        "headerName": "Nomes de cabeçalho podem conter apenas letras, dígitos e hifens.",
+        "headerValue": "Valores de cabeçalho são limitados a 1024 caracteres, sem caracteres de controle nem caracteres fora do Latin-1.",
+        "headerReserved": "Content-Type, User-Agent, X-OpenWA-* e cabeçalhos de conexão são definidos pelo gateway e não podem ser usados.",
+        "headerDuplicate": "Cada nome de cabeçalho pode ser usado apenas uma vez.",
+        "tooMany": "São permitidos no máximo 50 cabeçalhos personalizados.",
+        "secretLength": "O segredo de assinatura deve ter de 16 a 255 caracteres."
+      }
     }
   },
   "apiKeys": {
@@ -553,7 +762,9 @@
     "modalTitle": "Criar chave API",
     "createdTitle": "Chave API criada",
     "createdHint": "Copie esta chave agora. Você não poderá vê-la novamente.",
+    "copyKey": "Copiar chave",
     "namePlaceholder": "ex.: Chave de produção",
+    "nameTooShort": "Use pelo menos 3 caracteres.",
     "rolesTitle": "Referência de funções",
     "roles": {
       "admin": "Administrador",
@@ -572,11 +783,13 @@
       "status": "Status",
       "lastUsed": "Último uso",
       "actions": "Ações",
-      "sessions": "Sessões"
+      "sessions": "Sessões",
+      "restrictions": "Restrições"
     },
     "statuses": {
       "active": "Ativa",
-      "revoked": "Revogada"
+      "revoked": "Revogada",
+      "expired": "Expirada"
     },
     "empty": {
       "title": "Nenhuma chave API criada",
@@ -588,16 +801,16 @@
     "confirm": {
       "deleteTitle": "Excluir chave API",
       "revokeTitle": "Revogar chave API",
-      "deleteMessage": "Tem certeza que deseja excluir permanentemente <strong>{{name}}</strong>? Esta ação não pode ser desfeita.",
-      "revokeMessage": "Tem certeza que deseja revogar <strong>{{name}}</strong>? Ela deixará de funcionar.",
+      "deleteMessage": "Tem certeza que deseja excluir permanentemente <name/>? Esta ação não pode ser desfeita.",
+      "revokeMessage": "Tem certeza que deseja revogar <name/>? Ela deixará de funcionar.",
+      "signedIn": "Este painel está conectado com esta chave. Revogá-la ou excluí-la desconectará você.",
       "delete": "Excluir",
       "revoke": "Revogar"
     },
     "actions": {
-      "copy": "Copiar",
       "revoke": "Revogar",
       "delete": "Excluir",
-      "editSessions": "Editar sessões"
+      "edit": "Editar acesso"
     },
     "sessions": {
       "label": "Acesso às sessões",
@@ -605,10 +818,38 @@
       "all": "Todas as sessões",
       "empty": "Ainda não há sessões. Esta chave poderá acessar todas quando existirem.",
       "restricted": "{{count}} selecionadas",
-      "editTitle": "Editar acesso às sessões",
       "save": "Salvar",
       "choose": "Escolher sessões",
       "leaveAll": "Deixar para todas as sessões"
+    },
+    "edit": {
+      "title": "Editar acesso da chave",
+      "signedIn": "Este painel está conectado com esta chave. Alterar a função, os endereços IP, os chats ou a expiração pode desconectar você."
+    },
+    "restrictions": {
+      "none": "Nenhuma",
+      "ips": "IPs: {{count}}",
+      "chats": "Chats: {{count}}",
+      "expires": "Expira em {{date}}",
+      "expired": "Expirou em {{date}}"
+    },
+    "ips": {
+      "label": "Endereços IP permitidos (opcional)",
+      "hint": "Um endereço IP ou intervalo CIDR por linha. Deixe em branco para aceitar qualquer endereço.",
+      "invalid": "Não é um endereço IPv4 nem um intervalo CIDR: {{value}}"
+    },
+    "chats": {
+      "label": "Acesso a chats (opcional)",
+      "hint": "Um chat por linha: um ID de grupo terminado em @g.us, um ID de contato terminado em @c.us ou @lid, ou um número de telefone. Deixe em branco para todos os chats. Uma chave restrita a chats só pode usar as rotas abertas a esse tipo de chave; o acesso dela pelo WebSocket de eventos e pelo MCP fica limitado a esses chats.",
+      "lidHint": "Uma entrada @lid também admite o número de telefone associado a ela no momento. Se esse número passar para outra pessoa, esta chave pode alcançá-la: revise a chave quando um contato mudar de número.",
+      "invalid": "Não é um ID de chat nem um número de telefone: {{value}}",
+      "tooMany": "Chats demais ({{count}}): uma chave pode listar no máximo {{max}}."
+    },
+    "expiry": {
+      "label": "Expira em (opcional)",
+      "hint": "No fuso horário deste navegador. Deixe em branco para uma chave que nunca expira.",
+      "clear": "Remover expiração",
+      "invalid": "Informe data e hora completas, até o ano 9999, ou limpe o campo para uma chave que nunca expira."
     }
   },
   "logs": {
@@ -738,6 +979,7 @@
     "groupsSentSummary": "{{sent}}/{{total}} enviados",
     "groupSendCancelled": "{{count}}, cancelados",
     "groupSendStopped": "{{count}}, interrompido após HTTP {{status}}",
+    "groupSendStoppedNoAnswer": "{{count}}, interrompido: o gateway não respondeu",
     "response": {
       "timestamp": "Data/Hora",
       "messageId": "ID da mensagem",
@@ -748,6 +990,7 @@
     },
     "sendFailed": "Erro ao enviar a mensagem",
     "notOnWhatsApp": "Este número não está registrado no WhatsApp",
+    "tooLong": "Mais de {{max}} dígitos não é um único número de telefone. Digite apenas um número.",
     "batch": {
       "status": {
         "pending": "Pendente",
@@ -792,6 +1035,7 @@
     },
     "empty": {
       "title": "Nenhum modelo salvo",
+      "noMatch": "Nenhum modelo corresponde à sua pesquisa.",
       "description": "Crie um modelo reutilizável para agilizar respostas e notificações habituais.",
       "noSessionsTitle": "Nenhuma sessão disponível",
       "noSessionsDesc": "Crie uma sessão do WhatsApp antes de adicionar modelos.",
@@ -809,6 +1053,127 @@
       "copied": "Nome do modelo copiado"
     },
     "sessionSelect": "Sessão"
+  },
+  "numberChecker": {
+    "subtitle": "Verifique de forma silenciosa se números de telefone têm contas ativas no WhatsApp, sem enviar mensagens",
+    "zeroMessages": "Zero mensagens enviadas",
+    "noSession": {
+      "title": "Nenhuma sessão do WhatsApp ativa e conectada.",
+      "desc": "Para verificar números de telefone, o OpenWA requer pelo menos uma sessão autenticada.",
+      "goToSessions": "Ir para Sessões"
+    },
+    "tabs": {
+      "single": "Verificação individual",
+      "bulk": "Verificador de números em massa"
+    },
+    "session": {
+      "label": "Sessão do WhatsApp",
+      "none": "Nenhuma sessão pronta disponível",
+      "hint": "As consultas são feitas por meio desta conta do WhatsApp conectada."
+    },
+    "single": {
+      "title": "Verificar uma conta",
+      "phoneLabel": "Número de telefone",
+      "phonePlaceholder": "ex.: 919876543210 ou 6281234567890",
+      "check": "Verificar",
+      "checking": "Verificando...",
+      "tooLong": "Mais de {{max}} dígitos não é um único número de telefone. Verifique um número por vez.",
+      "autoPrefix": "Adicionar automaticamente o prefixo <strong>+91</strong> a números de 10 dígitos (números de 12 dígitos permanecem como estão)",
+      "silent": "<strong>Totalmente silencioso:</strong> esta consulta é feita diretamente no registro de contas do WhatsApp. O contato não recebe notificação, som nem mensagem.",
+      "resultTitle": "Resultado da verificação",
+      "querying": "Consultando os servidores do WhatsApp...",
+      "empty": "Informe um número de telefone e clique em \"Verificar\" para ver o status do número no WhatsApp."
+    },
+    "preview": {
+      "prefixed": "Será verificado como: <strong>+{{number}}</strong> (10 dígitos → prefixo 91 adicionado automaticamente)",
+      "kept": "Será verificado como: <strong>+{{number}}</strong> (12 dígitos → mantido como está)",
+      "digits": "Será verificado como: <strong>+{{number}}</strong> ({{digits}} dígitos)"
+    },
+    "prefixHint": {
+      "single": "O +91 é adicionado a números de 10 dígitos e a números de 11 dígitos com 0 inicial. Números com + ou 00 permanecem como foram digitados.",
+      "bulk": "O +91 é adicionado a números de 10 dígitos (ex.: 96...) e a números de 11 dígitos com 0 inicial. Números com + ou 00 permanecem como foram digitados.",
+      "off": "Os números são verificados como foram digitados, apenas com os dígitos, então inclua o código do país."
+    },
+    "result": {
+      "registered": "Registrado no WhatsApp",
+      "notRegistered": "Não registrado",
+      "avatarAlt": "Avatar",
+      "status": "Status",
+      "active": "Conta ativa",
+      "none": "Nenhuma conta encontrada",
+      "jid": "JID do WhatsApp",
+      "copyJid": "Copiar JID",
+      "copy": "Copiar",
+      "copied": "Copiado",
+      "checkedAt": "Hora da verificação",
+      "openTester": "Ir para o testador de mensagens"
+    },
+    "recent": {
+      "title": "Verificações recentes",
+      "clear": "Limpar histórico"
+    },
+    "table": {
+      "phone": "Número de telefone",
+      "status": "Status no WhatsApp",
+      "id": "ID do WhatsApp",
+      "time": "Hora"
+    },
+    "status": {
+      "registered": "Registrado",
+      "unregistered": "Não registrado",
+      "notRegistered": "Não registrado",
+      "failed": "Falhou"
+    },
+    "bulk": {
+      "title": "Verificador de números em massa",
+      "delayLabel": "Intervalo seguro entre consultas (ms)",
+      "delay1": "1000 ms / 1 s (recomendado)",
+      "delay2": "2000 ms / 2 s (mais seguro)",
+      "delay3": "3000 ms / 3 s (seguro para alto volume)",
+      "delayHint": "Tempo de espera entre as consultas para ficar abaixo do limite de taxa do gateway (padrão: 100 por minuto). O lote é interrompido se o gateway recusar novas consultas.",
+      "countryRule": "Regra de código de país",
+      "autoPrefix": "Adicionar automaticamente o prefixo <strong>+91</strong> (Índia) a números de 10 dígitos",
+      "numbersLabel": "Números a verificar (um por linha ou separados por vírgula)",
+      "numbersHint": "Cole números de telefone com o código do país, um por linha ou separados por vírgula. Até {{max}} números por lote.",
+      "parsed": "<strong>{{count}}</strong> número único identificado",
+      "parsed_other": "<strong>{{count}}</strong> números únicos identificados",
+      "parsed_many": "<strong>{{count}}</strong> números únicos identificados",
+      "tenDigitAdded": "({{ten}} de dez dígitos → +91 adicionado)",
+      "tenDigitAddedPreserved": "({{ten}} de dez dígitos → +91 adicionado, {{twelve}} de doze dígitos sem alteração)",
+      "tooMany": "Números demais: {{parsed}} identificados, no máximo {{max}} por lote. Remova {{excess}} para iniciar.",
+      "tooLong": "Ignorados, mais de {{max}} dígitos (não é um único número): {{count}}. Coloque cada número em uma linha.",
+      "start": "Iniciar verificação em lote",
+      "stop": "Parar verificação",
+      "export": "Exportar resultados (CSV)",
+      "exportHint": "O arquivo contém todos os dígitos. Uma planilha pode mostrar números longos como 9.19612E+11 ou remover um zero à esquerda; importe o arquivo e defina a coluna Phone Number como Texto para mantê-los como estão.",
+      "stoppedTitle": "Lote interrompido",
+      "checked": "Verificados",
+      "remaining": "Restantes",
+      "all": "Todos"
+    },
+    "stopped": {
+      "reason409": "A sessão não está conectada",
+      "reason429": "O limite de taxa do gateway foi atingido",
+      "reason503": "O WhatsApp não respondeu a uma consulta",
+      "reasonReloading": "O WhatsApp Web está recarregando a página",
+      "reasonOther": "O gateway recusou uma consulta",
+      "partial": "{{reason}} (HTTP {{status}}). A verificação parou no número {{attempted}} de {{total}}; {{count}} número não foi enviado. Tente novamente mais tarde.",
+      "partial_other": "{{reason}} (HTTP {{status}}). A verificação parou no número {{attempted}} de {{total}}; {{count}} números não foram enviados. Tente novamente mais tarde.",
+      "partial_many": "{{reason}} (HTTP {{status}}). A verificação parou no número {{attempted}} de {{total}}; {{count}} números não foram enviados. Tente novamente mais tarde.",
+      "noAnswer": "O gateway não respondeu. A verificação parou no número {{attempted}} de {{total}}. Tente novamente mais tarde.",
+      "last": "{{reason}} (HTTP {{status}}). A última consulta falhou. Tente novamente mais tarde."
+    },
+    "toast": {
+      "enterNumber": "Informe um número de telefone para verificar.",
+      "noSession": "Nenhuma sessão do WhatsApp pronta.",
+      "checkFailed": "Falha na verificação",
+      "unknownError": "Erro de consulta desconhecido",
+      "lookupFailed": "Falha na consulta",
+      "enterNumbers": "Informe números de telefone válidos (um por linha ou separados por vírgula).",
+      "completed": "Verificação concluída: {{count}} número.",
+      "completed_other": "Verificação concluída: {{count}} números.",
+      "completed_many": "Verificação concluída: {{count}} números."
+    }
   },
   "infrastructure": {
     "title": "Infraestrutura",
@@ -832,7 +1197,7 @@
       "sslRejectUnauthorized": "Verificar certificado SSL",
       "sslRejectUnauthorizedDesc": "Rejeitar certificados autoassinados ou inválidos. Desative para Postgres gerenciado com certificados autoassinados (Supabase, Heroku, Render, Railway).",
       "migrationsTitle": "Migrações do banco de dados",
-      "migrationsStatus": "O esquema é sincronizado automaticamente com TypeORM",
+      "migrationsStatus": "Migrações pendentes são aplicadas automaticamente na inicialização",
       "migrationsHint": "As migrações são gerenciadas automaticamente. Use a CLI para migrações manuais."
     },
     "engine": {
@@ -855,7 +1220,7 @@
     "redis": {
       "title": "Redis",
       "enable": "Habilitar Redis",
-      "enableDesc": "Necessário para cache, armazenamento de sessões e filas BullMQ",
+      "enableDesc": "Usado para cache, filas BullMQ, contadores de limite de taxa e distribuição de WebSocket entre vários nós",
       "useBuiltIn": "Usar contêiner Redis integrado",
       "builtInDesc": "OpenWA gerenciará um contêiner Redis para você",
       "queueTitle": "Habilitar sistema de filas BullMQ",
@@ -867,7 +1232,7 @@
       "failed": "Falhou",
       "viewBullMq": "Ver painel BullMQ",
       "disabledTitle": "Redis está desabilitado",
-      "disabledDesc": "Habilite o Redis para cache, armazenamento de sessões e filas de mensagens BullMQ.",
+      "disabledDesc": "Habilite o Redis para cache, filas de mensagens BullMQ, contadores de limite de taxa e distribuição de WebSocket entre vários nós.",
       "passwordOptional": "(opcional)",
       "bullMqUrlCopied": "URL do painel do Bull MQ copiada",
       "bullMqUrlHint": "Abra com uma chave de API ADMIN — uma aba do navegador não consegue autenticar."
@@ -901,27 +1266,34 @@
       "successTitle": "✅ Servidor pronto",
       "errorTitle": "❌ Erro ao reiniciar",
       "idleDesc": "A configuração foi salva em <code>.env.generated</code>.<br/>É necessário reiniciar o servidor para aplicar as alterações.",
+      "stopsContainers": "A reinicialização também vai parar estes contêineres integrados, que mantêm seus dados e não são excluídos:",
       "later": "Reiniciar depois",
       "now": "Reiniciar agora",
       "restartingMsg": "Reiniciando servidor... {{count}}s",
       "checking": "Verificando status do servidor...",
       "dontClose": "Por favor, não feche esta janela",
       "successMsg": "O servidor voltou a ficar online! A página será recarregada automaticamente.",
-      "errorMsg": "O servidor não respondeu após 30 segundos. Verifique os logs do Docker e reinicie manualmente.",
+      "errorMsg": "O servidor não respondeu. Verifique os logs do Docker e reinicie manualmente.",
+      "outcomeUnknown": "O proxy retornou um erro antes de o servidor responder, então não é possível saber se a reinicialização está em andamento. Recarregue a página em um minuto para verificar.",
       "reload": "Recarregar página"
     },
     "toasts": {
       "saveFailed": "Erro ao salvar"
     },
     "envPinNote": "Fixado pela variável de ambiente {{name}}: este é o valor em execução; as alterações do painel não serão aplicadas até que essa variável seja removida.",
+    "envPinFlagNote": "Fixado pela variável de ambiente {{name}}: enquanto valer true e este serviço estiver em uso, o contêiner integrado é iniciado a cada inicialização do servidor, mesmo com esta opção desativada.",
     "pendingRestartNote": "Salvo, mas ainda não aplicado: reinicie o servidor para que esta alteração tenha efeito.",
+    "pendingBuiltInNote": "Salvo, mas ainda não aplicado: o servidor está usando um serviço externo agora, e uma reinicialização o trocará para o contêiner integrado.",
+    "pendingExternalNote": "Salvo, mas ainda não aplicado: o servidor está usando o contêiner integrado agora, e uma reinicialização o trocará para um serviço externo.",
     "migration": {
       "title": "Atenção: isso altera o backend de dados",
       "dbWarning": "O novo banco de dados começa vazio. Baixe agora um backup dos seus dados atuais (enquanto ainda estiver no banco de dados anterior) e restaure-o após reiniciar.",
       "storageWarning": "Os arquivos de mídia existentes não são transferidos automaticamente para o novo backend de armazenamento; eles permanecerão no local anterior.",
       "downloadBackup": "Baixar backup primeiro",
       "backupTitle": "Backup e restauração de dados",
-      "backupHint": "Exporte todos os dados como JSON antes de trocar o banco de dados e importe-os após a troca. O backup contém segredos de webhook e credenciais de proxy em texto simples: guarde-o com segurança e exclua-o após restaurar.",
+      "backupHint": "Exporte todos os dados como JSON antes de trocar o banco de dados e importe-os após a troca. Segredos de assinatura de webhook, cabeçalhos personalizados de webhook e credenciais de proxy não são incluídos; informe-os novamente após restaurar. Os segredos das instâncias de integração são omitidos por padrão e incluídos apenas se você marcar a opção abaixo.",
+      "includePluginSecrets": "Incluir segredos das instâncias de plugins",
+      "includePluginSecretsHint": "Inclui segredos de entrada das integrações e campos secretos de configuração de plugins em texto simples. Guarde o arquivo com segurança e exclua-o após restaurar.",
       "export": "Exportar dados",
       "import": "Importar dados",
       "exportFailed": "Não foi possível exportar os dados",
@@ -969,7 +1341,7 @@
     "config": {
       "title": "Configurar {{name}}",
       "noOptions": "Não há opções de configuração disponíveis para este plugin",
-      "uiHandshakeError": "A interface de configuração do plugin não foi iniciada. Use o formulário abaixo, se disponível.",
+      "uiHandshakeError": "A interface de configuração do plugin não foi iniciada.",
       "save": "Salvar configuração",
       "addItem": "Adicionar",
       "tabConfig": "Configuração",
@@ -1000,11 +1372,12 @@
       "healthFail": "Verificação de saúde falhou",
       "healthError": "Erro na verificação de saúde",
       "savedTitle": "Configuração salva",
-      "savedDesc": "É necessário reiniciar o servidor para aplicar as alterações.",
+      "savedDesc": "As alterações entram em vigor sem reiniciar o servidor.",
       "saveFailed": "Erro ao salvar",
       "installed": "Plugin instalado",
       "installFailed": "Erro na instalação",
       "uninstalled": "Plugin desinstalado",
+      "uninstalledWithWarning": "Plugin desinstalado, com um aviso",
       "uninstallFailed": "Erro ao desinstalar",
       "enableFailedTitle": "Falha ao ativar",
       "disableFailedTitle": "Falha ao desativar",
@@ -1105,7 +1478,7 @@
   },
   "search": {
     "placeholder": "Pesquisar mensagens…",
-    "results": "{{count}} resultados",
+    "loadMore": "Mostrar mais ({{shown}} de {{total}})",
     "empty": "Nenhuma mensagem encontrada.",
     "error": "Falha na pesquisa. Tente novamente.",
     "unavailable": "A pesquisa não está configurada.",

@@ -1,14 +1,39 @@
+import { memo, useCallback, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, CircleDashed, Loader2, Megaphone, Plus, Search } from 'lucide-react';
+import {
+  AlertCircle,
+  Archive,
+  ArrowLeft,
+  BellOff,
+  Pin,
+  CircleDashed,
+  Loader2,
+  Megaphone,
+  MessageSquarePlus,
+  Plus,
+  Search,
+  TextSearch,
+  X,
+} from 'lucide-react';
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { Channel, Chat, ContactStatusGroup, Session } from '../../services/api';
 import { useRole } from '../../hooks/useRole';
+import { CHAT_LIST_FILTERS, type ChatListFilter } from '../../utils/chatFilters';
+import { chatTitle, savedChatName } from '../../utils/formatPhone';
+import { onTabListKeyDown } from '../../utils/tabKeys';
+import { contactSnippet, isVCardBody } from '../../utils/vcard';
 import ChatAvatar from './ChatAvatar';
+import SessionPicker from './SessionPicker';
+import ChatRowMenu from './ChatRowMenu';
+import type { ChatRowActions } from './chatActionItems';
 
 export type ChatsTab = 'chats' | 'channels' | 'status';
 
 interface ChatSidebarProps {
+  /** The ready sessions the page can open. */
   sessions: Session[];
+  /** Every session the gateway lists, for the switcher to show with its state; defaults to `sessions`. */
+  pickerSessions?: Session[];
   selectedSessionId: string;
   onSelectSession: (sessionId: string) => void;
   activeTab: ChatsTab;
@@ -17,12 +42,29 @@ interface ChatSidebarProps {
   onSearchQueryChange: (query: string) => void;
   onComposeStatus: () => void;
   formatChatTime: (timestamp?: number) => string;
+  /** The full-text message search, or null when this key may not search. Shown behind a header toggle. */
+  messageSearch?: ReactNode;
+  /** Opens the new-chat panel; absent for a key that cannot write. */
+  onNewChat?: () => void;
+  /** The new-chat panel, rendered in place of the lists while it is open. */
+  newChatPanel?: ReactNode;
   chatsTab: {
     loading: boolean;
+    /** Set when the filter in use cannot be decided because the address book could not be read. */
+    filterError?: { retrying: boolean; onRetry: () => void };
     chats: Chat[];
+    filter: ChatListFilter;
+    onFilterChange: (filter: ChatListFilter) => void;
     activeChatId?: string;
     pictures?: Record<string, string | null>;
-    onSelectChat: (chat: Chat) => void;
+    /** Parked composer text by chat id (current session). Shown on rows that are not open. */
+    drafts?: Record<string, string>;
+    /** `byPointer` says the row was clicked with a mouse, a pen or a finger, where a key leaves it unset. */
+    onSelectChat: (chat: Chat, byPointer?: boolean) => void;
+    /** The actions behind the chevron on a group or 1:1 row. */
+    rowActions?: ChatRowActions;
+    /** The archive: how many chats it holds, whether the list shows it, and the switch between the two. */
+    archive?: { count: number; showing: boolean; onToggle: () => void };
   };
   channelsTab: {
     engineLoading: boolean;
@@ -41,54 +83,77 @@ interface ChatSidebarProps {
   };
 }
 
-// LEFT SIDEBAR: session selector, Chats/Channels/Status tab bar, search, and the per-tab lists.
-// The page owns all queries/state; this component renders them and reports interactions up.
-function ChatSidebar({
-  sessions,
-  selectedSessionId,
-  onSelectSession,
-  activeTab,
-  onSwitchTab,
-  searchQuery,
-  onSearchQueryChange,
-  onComposeStatus,
-  formatChatTime,
-  chatsTab,
-  channelsTab,
-  statusTab,
-}: ChatSidebarProps) {
-  const { t } = useTranslation();
-  // Posting a status needs an operator key; a read-only key would only reach a 403.
-  const { canWrite } = useRole();
+interface ChatListRowProps {
+  chat: Chat;
+  active: boolean;
+  pictureUrl?: string | null;
+  formatChatTime: (timestamp?: number) => string;
+  /** The day the list was drawn on (Date.toDateString), which decides Today and Yesterday in the time. */
+  today: string;
+  /** Unsent composer text parked for this chat. The row of the open chat does not show it. */
+  draft?: string;
+  onSelectChat: (chat: Chat, byPointer?: boolean) => void;
+  rowActions?: ChatRowActions;
+  menuOpen: boolean;
+  onMenuOpenChange: (chatId: string, open: boolean) => void;
+}
 
-  const formatLastMessageSnippet = (chat: Chat) => chat.lastMessage || '';
-
-  // Shared row markup for the Chats and Status lists — a plain function (not memoized) since it
-  // closes over render-scoped props (chatsTab.activeChatId, chatsTab.pictures) that already
-  // change every render.
-  const renderChatRow = (chat: Chat) => {
-    const isActive = chatsTab.activeChatId === chat.id;
-    return (
+// One row of the chat list, with its menu for a group or a 1:1 chat. Drawn again only when what it shows changes, so
+// a keystroke in the composer or a message for another chat leaves every other row alone, however long the list.
+// The page's row actions are new functions on each of its renders, and a closed menu runs none of them (it asks for
+// what it needs once open, see ChatRowMenu), so their identity counts only for the row whose menu is open, which then
+// follows the page: a contact the address book now holds turns Save into Rename.
+const ChatListRow = memo(
+  function ChatListRow({
+    chat,
+    active,
+    pictureUrl,
+    formatChatTime,
+    draft,
+    onSelectChat,
+    rowActions,
+    menuOpen,
+    onMenuOpenChange,
+  }: ChatListRowProps) {
+    const { t } = useTranslation();
+    const onOpenChange = useCallback((open: boolean) => onMenuOpenChange(chat.id, open), [onMenuOpenChange, chat.id]);
+    // Contact shares store the raw vCard in lastMessage; show name/phone (or a label) instead.
+    const lastSnippet =
+      chat.lastMessageType === 'contact' || isVCardBody(chat.lastMessage)
+        ? contactSnippet(chat.lastMessage, `👤 ${t('chats.media.contact')}`)
+        : chat.lastMessage || '';
+    // Text that is only whitespace is nothing to send, so it is no draft to show either.
+    const showDraft = Boolean(draft?.trim()) && !active;
+    const snippetTitle = showDraft ? draft : lastSnippet;
+    const card = (
       <div
-        key={chat.id}
         role="button"
         tabIndex={0}
-        aria-current={isActive ? 'true' : undefined}
-        className={`chat-item-card ${isActive ? 'active' : ''}`}
-        onClick={() => chatsTab.onSelectChat(chat)}
+        data-chat-id={chat.id}
+        aria-current={active ? 'true' : undefined}
+        className={`chat-item-card ${active ? 'active' : ''} ${chat.unreadCount !== 0 ? 'unread' : ''}`}
+        // A double click's second press would move focus from the message field back to the row, and its click opens
+        // nothing, so nothing would return it: that press is refused.
+        onMouseDown={e => {
+          if (e.detail > 1) e.preventDefault();
+        }}
+        // A click made with a pointer has a count. One with no press behind it (assistive technology, a script) has
+        // none and, like Enter and Space below, leaves focus on the row.
+        onClick={e => onSelectChat(chat, e.detail > 0)}
         onKeyDown={e => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            chatsTab.onSelectChat(chat);
+            onSelectChat(chat);
           }
         }}
       >
-        <ChatAvatar pictureUrl={chatsTab.pictures?.[chat.id]} kind={chat.kind} />
+        <ChatAvatar chatId={chat.id} pictureUrl={pictureUrl} kind={chat.kind} />
 
         <div className="chat-item-info">
           <div className="chat-item-top">
-            <span className="chat-item-name" title={chat.name || chat.id}>
-              {chat.name || chat.id.split('@')[0]}
+            {/* The tooltip adds what the text does not say: the id of a chat with no name of its own. */}
+            <span className="chat-item-name" title={savedChatName(chat) ? chatTitle(chat) : chat.id}>
+              {chatTitle(chat)}
             </span>
             {chat.kind !== 'individual' && chat.kind !== 'unknown' && (
               <span className={`chat-kind-badge kind-${chat.kind}`}>{t(`chats.kind.${chat.kind}`)}</span>
@@ -100,56 +165,159 @@ function ChatSidebar({
           </div>
           <div className="chat-item-bottom">
             {/* An empty snippet with a timestamp is a message with no text (a voice note, a sticker,
-                an uncaptioned photo), not an empty chat. */}
-            <span className="chat-item-snippet" title={formatLastMessageSnippet(chat)}>
-              {formatLastMessageSnippet(chat) ||
-                (!chat.timestamp && <span className="no-message">{t('chats.noMessageYet')}</span>)}
+                an uncaptioned photo), not an empty chat. A parked draft replaces the last-message
+                preview until the room is open again. Its label stands beside the snippet, not in it:
+                inside, the label's first letter would set the direction of the whole line, and a draft
+                written the other way round would lose its start to the ellipsis. */}
+            {showDraft && <span className="chat-item-draft-label">{t('chats.draftLabel')}</span>}
+            <span className="chat-item-snippet" title={snippetTitle || undefined}>
+              {showDraft
+                ? draft
+                : lastSnippet || (!chat.timestamp && <span className="no-message">{t('chats.noMessageYet')}</span>)}
             </span>
-            {chat.unreadCount > 0 && (
+            {(chat.muted || chat.pinned) && (
+              <span className="chat-item-flags">
+                {chat.muted && <BellOff size={15} role="img" aria-label={t('chats.rowActions.mutedLabel')} />}
+                {chat.pinned && <Pin size={15} role="img" aria-label={t('chats.rowActions.pinnedLabel')} />}
+              </span>
+            )}
+            {/* A negative count is a chat marked unread (Baileys reports -1): a badge with no number. Each badge is an
+                image, as the flags beside it are: a label on a bare span is dropped by most screen readers. */}
+            {chat.unreadCount < 0 ? (
               <span
                 className="chat-unread-badge"
+                role="img"
+                title={t('chats.markedUnread')}
+                aria-label={t('chats.markedUnread')}
+              />
+            ) : chat.unreadCount > 0 ? (
+              <span
+                className="chat-unread-badge"
+                role="img"
                 title={t('chats.unreadBadge', { count: chat.unreadCount })}
                 aria-label={t('chats.unreadBadge', { count: chat.unreadCount })}
               >
                 {chat.unreadCount > 99 ? '99+' : chat.unreadCount}
               </span>
-            )}
+            ) : null}
           </div>
         </div>
       </div>
     );
-  };
+    if (!rowActions || (chat.kind !== 'group' && chat.kind !== 'individual')) return card;
+    return (
+      <div className="chat-item-wrap has-menu">
+        {card}
+        <ChatRowMenu chat={chat} actions={rowActions} open={menuOpen} onOpenChange={onOpenChange} />
+      </div>
+    );
+  },
+  (a, b) =>
+    a.chat === b.chat &&
+    a.active === b.active &&
+    a.pictureUrl === b.pictureUrl &&
+    a.formatChatTime === b.formatChatTime &&
+    a.today === b.today &&
+    a.draft === b.draft &&
+    a.onSelectChat === b.onSelectChat &&
+    a.menuOpen === b.menuOpen &&
+    a.onMenuOpenChange === b.onMenuOpenChange &&
+    (b.menuOpen ? a.rowActions === b.rowActions : !a.rowActions === !b.rowActions),
+);
+
+// LEFT SIDEBAR: session switcher, header actions, Chats/Channels/Status tab bar, search, quick filters,
+// and the per-tab lists. The page owns all queries/state; this component renders them and reports
+// interactions up.
+function ChatSidebar({
+  sessions,
+  pickerSessions,
+  selectedSessionId,
+  onSelectSession,
+  activeTab,
+  onSwitchTab,
+  searchQuery,
+  onSearchQueryChange,
+  onComposeStatus,
+  formatChatTime,
+  messageSearch,
+  onNewChat,
+  newChatPanel,
+  chatsTab,
+  channelsTab,
+  statusTab,
+}: ChatSidebarProps) {
+  const { t } = useTranslation();
+  // Posting a status needs an operator key; a read-only key would only reach a 403.
+  const { canWrite, scoped } = useRole();
+  const [showMessageSearch, setShowMessageSearch] = useState(false);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  // The one row whose menu is open (opening another closes it), drawn again as the page's actions change.
+  const [menuChatId, setMenuChatId] = useState<string | null>(null);
+  const onMenuOpenChange = useCallback(
+    (chatId: string, open: boolean) => setMenuChatId(current => (open ? chatId : current === chatId ? null : current)),
+    [],
+  );
+  // Read on every render of the list, so the rows' Today and Yesterday move on with the first render of a new day.
+  const today = new Date().toDateString();
+
+  if (newChatPanel) {
+    return <aside className="chats-sidebar">{newChatPanel}</aside>;
+  }
 
   return (
     <aside className="chats-sidebar">
-      <div className="sidebar-header-box">
-        {/* Session selector */}
-        <div className="session-select-group">
-          <label className="form-label" htmlFor="csb-1">
-            {t('chats.sessionLabel')}
-          </label>
-          <select
-            id="csb-1"
-            value={selectedSessionId}
-            onChange={e => onSelectSession(e.target.value)}
-            className="session-selector"
-          >
-            {sessions.map(s => (
-              <option key={s.id} value={s.id}>
-                {s.name} ({s.phone || t('chats.noPhone')})
-              </option>
-            ))}
-          </select>
-        </div>
+      <header className="sidebar-header">
+        <SessionPicker
+          sessions={pickerSessions ?? sessions}
+          selectedSessionId={selectedSessionId}
+          onSelectSession={onSelectSession}
+          // A session-scoped key cannot create a session (the Sessions page hides its form), so it gets no
+          // link to pair another number.
+          canAddSession={canWrite && !scoped}
+        />
 
+        <div className="sidebar-header-actions">
+          {messageSearch && (
+            <button
+              type="button"
+              className={`icon-btn ${showMessageSearch ? 'active' : ''}`}
+              onClick={() => setShowMessageSearch(open => !open)}
+              title={t('chats.searchMessages')}
+              aria-label={t('chats.searchMessages')}
+              aria-pressed={showMessageSearch}
+            >
+              <TextSearch size={22} />
+            </button>
+          )}
+          {onNewChat && (
+            <button
+              type="button"
+              className="icon-btn"
+              data-new-chat
+              onClick={onNewChat}
+              title={t('chats.newChat.title')}
+              aria-label={t('chats.newChat.title')}
+            >
+              <MessageSquarePlus size={22} />
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Full-text search over the stored messages of every session, collapsed by default. */}
+      {messageSearch && showMessageSearch && <div className="sidebar-message-search">{messageSearch}</div>}
+
+      <div className="sidebar-header-box">
         {/* Chats / Channels / Status tabs */}
-        <div className="chats-tabs" role="tablist">
+        <div className="chats-tabs" role="tablist" onKeyDown={onTabListKeyDown}>
           {(['chats', 'channels', 'status'] as const).map(tab => (
             <button
               key={tab}
               type="button"
               role="tab"
               aria-selected={activeTab === tab}
+              tabIndex={activeTab === tab ? 0 : -1}
               className={`chats-tab ${activeTab === tab ? 'active' : ''}`}
               onClick={() => onSwitchTab(tab)}
             >
@@ -162,11 +330,27 @@ function ChatSidebar({
         <div className="chat-search-input">
           <Search size={18} />
           <input
+            ref={searchRef}
             type="text"
             placeholder={t('chats.searchPlaceholder')}
             value={searchQuery}
             onChange={e => onSearchQueryChange(e.target.value)}
           />
+          {searchQuery && (
+            <button
+              type="button"
+              className="search-clear"
+              onClick={() => {
+                onSearchQueryChange('');
+                // The button leaves the page with the text, and focus would go with it.
+                searchRef.current?.focus();
+              }}
+              aria-label={t('chats.clearSearch')}
+              title={t('chats.clearSearch')}
+            >
+              <X size={16} />
+            </button>
+          )}
         </div>
 
         {/* Compose a new status — only meaningful on the Status tab. */}
@@ -178,20 +362,85 @@ function ChatSidebar({
         )}
       </div>
 
+      {/* Quick filters over the chat list. Toggle buttons, not tabs: the tab bar above already is one. */}
+      {activeTab === 'chats' && (
+        <div className="chat-filters" role="group" aria-label={t('chats.filters.label')}>
+          {CHAT_LIST_FILTERS.map(filter => (
+            <button
+              key={filter}
+              type="button"
+              aria-pressed={chatsTab.filter === filter}
+              className={`chat-filter-pill ${chatsTab.filter === filter ? 'active' : ''}`}
+              onClick={() => chatsTab.onFilterChange(filter)}
+            >
+              {t(`chats.filters.${filter}`)}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Chat list */}
       {activeTab === 'chats' && (
         <div className="chats-list">
+          {/* The archive's entry heads the list, and its view says where it is and leads back. */}
+          {!chatsTab.loading && chatsTab.archive && (chatsTab.archive.showing || chatsTab.archive.count > 0) && (
+            <button type="button" className="chat-archive-entry" onClick={chatsTab.archive.onToggle}>
+              {chatsTab.archive.showing ? <ArrowLeft size={20} /> : <Archive size={20} />}
+              <span>
+                {chatsTab.archive.showing ? t('chats.rowActions.archivedTitle') : t('chats.rowActions.archivedEntry')}
+              </span>
+              {!chatsTab.archive.showing && <span className="chat-archive-count">{chatsTab.archive.count}</span>}
+            </button>
+          )}
           {chatsTab.loading ? (
             <div className="chats-list-loading">
               <Loader2 className="animate-spin" size={24} />
               <span>{t('chats.loadingChats')}</span>
             </div>
+          ) : chatsTab.filterError ? (
+            <div className="chats-list-empty">
+              <AlertCircle size={24} className="text-warn" />
+              <span>{t('chats.newChat.contactsError')}</span>
+              {/* aria-disabled, not disabled, so the keyboard stays on the button while the read runs; Chats.css dims it. */}
+              <button
+                type="button"
+                className="btn-secondary"
+                aria-disabled={chatsTab.filterError.retrying}
+                aria-busy={chatsTab.filterError.retrying}
+                onClick={() => {
+                  if (!chatsTab.filterError?.retrying) chatsTab.filterError?.onRetry();
+                }}
+              >
+                {chatsTab.filterError.retrying && <Loader2 className="animate-spin" size={16} />}
+                {t('common.retry')}
+              </button>
+            </div>
           ) : chatsTab.chats.length === 0 ? (
             <div className="chats-list-empty">
-              <span>{t('chats.empty')}</span>
+              <span>
+                {chatsTab.archive?.showing
+                  ? t('chats.rowActions.archiveEmpty')
+                  : chatsTab.filter === 'all'
+                    ? t('chats.empty')
+                    : t('chats.noFilterResults')}
+              </span>
             </div>
           ) : (
-            chatsTab.chats.map(renderChatRow)
+            chatsTab.chats.map(chat => (
+              <ChatListRow
+                key={chat.id}
+                chat={chat}
+                active={chatsTab.activeChatId === chat.id}
+                pictureUrl={chatsTab.pictures?.[chat.id]}
+                formatChatTime={formatChatTime}
+                today={today}
+                draft={chatsTab.drafts?.[chat.id]}
+                onSelectChat={chatsTab.onSelectChat}
+                rowActions={chatsTab.rowActions}
+                menuOpen={menuChatId === chat.id}
+                onMenuOpenChange={onMenuOpenChange}
+              />
+            ))
           )}
         </div>
       )}
@@ -222,12 +471,18 @@ function ChatSidebar({
             <div className="chats-list-empty">
               <span>{t('chats.channels.empty')}</span>
             </div>
+          ) : channelsTab.channels.length === 0 ? (
+            // Subscribed, but the search matches none of them.
+            <div className="chats-list-empty">
+              <span>{t('chats.empty')}</span>
+            </div>
           ) : (
             channelsTab.channels.map(ch => (
               <div
                 key={ch.id}
                 role="button"
                 tabIndex={0}
+                data-chat-id={ch.id}
                 aria-current={channelsTab.activeChannelId === ch.id ? 'true' : undefined}
                 className={`chat-item-card ${channelsTab.activeChannelId === ch.id ? 'active' : ''}`}
                 onClick={() => channelsTab.onSelectChannel(ch)}
@@ -238,8 +493,8 @@ function ChatSidebar({
                   }
                 }}
               >
-                <div className="chat-avatar">
-                  <Megaphone size={20} />
+                <div className="chat-avatar avatar-md">
+                  <Megaphone size={22} strokeWidth={1.75} />
                 </div>
                 <div className="chat-item-info">
                   <div className="chat-item-top">
@@ -282,6 +537,7 @@ function ChatSidebar({
                 key={group.contact.id}
                 role="button"
                 tabIndex={0}
+                data-chat-id={group.contact.id}
                 aria-current={statusTab.activeContactId === group.contact.id ? 'true' : undefined}
                 className={`chat-item-card ${statusTab.activeContactId === group.contact.id ? 'active' : ''}`}
                 onClick={() => statusTab.onSelectContact(group.contact.id)}
@@ -292,8 +548,8 @@ function ChatSidebar({
                   }
                 }}
               >
-                <div className="chat-avatar">
-                  <CircleDashed size={20} />
+                <div className="chat-avatar avatar-md">
+                  <CircleDashed size={22} strokeWidth={1.75} />
                 </div>
                 <div className="chat-item-info">
                   <div className="chat-item-top">

@@ -1,6 +1,7 @@
 import { Module, DynamicModule, Type } from '@nestjs/common';
 import { TypeOrmModule, getRepositoryToken } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { ThrottlerStorage } from '@nestjs/throttler';
 import { PluginInstance } from './entities/plugin-instance.entity';
 import { IngressEvent } from './entities/ingress-event.entity';
 import { IntegrationDeliveryFailure } from './entities/integration-delivery-failure.entity';
@@ -8,8 +9,9 @@ import { PluginInstanceService } from './plugin-instance.service';
 import { IngressEventService } from './ingress-event.service';
 import { IngressService, IngressRouteDescriptor } from './ingress.service';
 import { IngressController } from './ingress.controller';
+import { admitIngressInstance } from './ingress-instance-limit';
 import { IngressEnqueueService, buildIngressDeadLetterRow } from './ingress-enqueue.service';
-import { IngressReconcilerService } from './ingress-reconciler.service';
+import { IngressReconcilerService, resolveIngressReconcilerOptions } from './ingress-reconciler.service';
 import { RedriveService } from './redrive.service';
 import { RedriveController } from './redrive.controller';
 import { IntegrationRetentionService } from './integration-retention.service';
@@ -69,6 +71,7 @@ if (process.env.QUEUE_ENABLED === 'true') {
         IngressEnqueueService,
         getRepositoryToken(IntegrationDeliveryFailure, 'data'),
         EngineRegistry,
+        ThrottlerStorage,
       ],
       useFactory: (
         instances: PluginInstanceService,
@@ -77,6 +80,7 @@ if (process.env.QUEUE_ENABLED === 'true') {
         ingressEnqueue: IngressEnqueueService,
         failures: Repository<IntegrationDeliveryFailure>,
         registry: EngineRegistry,
+        throttlerStorage: ThrottlerStorage,
       ) => {
         const dlqLogger = createLogger('IngressEnqueue');
         const ingressLogger = createLogger('Ingress');
@@ -84,17 +88,30 @@ if (process.env.QUEUE_ENABLED === 'true') {
           instances: { resolve: (pluginId, instanceId) => instances.resolve(pluginId, instanceId) },
           manifestRoute: (pluginId, route): IngressRouteDescriptor | undefined =>
             loader.getPlugin(pluginId)?.manifest.ingress?.find(r => r.route === route),
-          events: { recordOrSkip: input => events.recordOrSkip(input) },
+          events: {
+            recordOrSkip: input => events.recordOrSkip(input),
+            getPayloadHash: key => events.getPayloadHash(key),
+          },
           // O(1) in-memory liveness probe for the `session-alive` preflight: a Map read + a field read.
           // MUST stay cheap — never call engine.initialize() here (that is the slow/blocking path bounded
           // separately by the #667/#696 init-timeout). Undefined = no live engine (stopped/deleted).
           sessionStatus: (scope: string) => registry.get(scope)?.getStatus(),
+          // A plugin the boot restore has not reached has no worker to take a delivery. A route that wants an
+          // answer is refused with a retryable 503 before anything is persisted; any other is accepted and held.
+          restorePending: (pluginId: string) => loader.isRestorePending(pluginId),
+          // Queue off: the dispatch would run inline, so the persisted row waits for the reconciler. With the
+          // reconciler off nothing would ever replay it, so the inline attempt (and its dead letter) stays.
+          deferDispatch: (pluginId: string) =>
+            ingressEnqueue.defersInlineDispatch(pluginId) && resolveIngressReconcilerOptions().intervalMs > 0,
           // Audit sink for preflight rejections (they leave no dedup/DLQ row). The Prometheus counter is
           // a separate follow-up (see plan notes); the structured log is the MVP audit surface.
           log: (event, meta) => ingressLogger.warn(event, meta),
+          // The app's global throttler storage (Redis when enabled), so the bucket is shared across nodes.
+          admitInstance: (pluginId, instanceId) => admitIngressInstance(throttlerStorage, pluginId, instanceId),
           // Live ingress delivery: record the dispatch outcome on the event row (so the reconciler
-          // can tell a stranded 'pending' row from one that reached the dispatch tier) and, on a
-          // swallowed inline-dispatch failure, persist a dead-letter row so RedriveService can replay
+          // can tell a stranded 'pending' row from one whose delivery settled; a queued one stays 'pending'
+          // with its payload until the worker settles it, so a job Redis loses is replayed from the row) and,
+          // on a swallowed inline-dispatch failure, persist a dead-letter row so RedriveService can replay
           // it — IngressService.handle() always 202s, so nothing else would. RedriveService calls
           // enqueue() directly (it is already replaying a DLQ row) so it never double-writes here.
           // Both writes are best-effort: a failure must not 500 the ingress request (the delivery is

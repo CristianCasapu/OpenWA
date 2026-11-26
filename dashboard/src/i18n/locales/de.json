@@ -36,7 +36,10 @@
     "hoursAgo": "vor {{count}} Std.",
     "hoursAgo_other": "vor {{count}} Std.",
     "optional": "optional",
+    "fieldTooLong": "Auf {{max}} Zeichen begrenzt (aktuell {{count}}).",
     "language": "Sprache",
+    "changeLanguage": "Sprache ändern",
+    "joinedName": "{{first}}, {{second}}",
     "back": "Zurück",
     "next": "Weiter",
     "previous": "Zurück",
@@ -46,21 +49,20 @@
     "refresh": "Aktualisieren",
     "errorGeneric": "Ein Fehler ist aufgetreten",
     "unknownError": "Unbekannter Fehler",
-    "retry": "Erneut versuchen"
+    "retry": "Erneut versuchen",
+    "copyFailed": "Kopieren in die Zwischenablage fehlgeschlagen"
   },
   "theme": {
     "light": "Hell",
     "dark": "Dunkel",
     "system": "System",
-    "label": "Design: {{value}}",
-    "appearance": "Darstellung",
-    "mode": "Modus",
     "toggleTo": "Zu {{value}} wechseln"
   },
   "nav": {
     "dashboard": "Dashboard",
     "sessions": "Sitzungen",
     "chats": "Chats",
+    "numberChecker": "Nummernprüfung",
     "webhooks": "Webhooks",
     "templates": "Vorlagen",
     "apiKeys": "API-Schlüssel",
@@ -70,8 +72,10 @@
     "logs": "Protokolle"
   },
   "chats": {
+    "edited": "Bearbeitet",
     "media": {
       "location": "Standort",
+      "contact": "Kontakt",
       "call": "Anruf",
       "callMissed": "Verpasster Anruf",
       "callVideo": "Videoanruf",
@@ -79,7 +83,6 @@
       "omitted": "Medien",
       "image": "Bild"
     },
-    "subtitle": "WhatsApp-Nachrichten in Echtzeit senden und beantworten",
     "noSessionsTitle": "Keine verbundenen Sitzungen",
     "noSessionsDesc": "Bitte verbinde zuerst im Menü <1>Sitzungen</1> eine WhatsApp-Sitzung, um die Chat-Funktion zu verwenden.",
     "sessionLabel": "WhatsApp-Sitzung",
@@ -88,11 +91,16 @@
     "loadingChats": "Chats werden geladen...",
     "empty": "Keine Chats",
     "noMessageYet": "Noch keine Nachrichten",
+    "draftLabel": "Entwurf:",
     "unreadBadge": "{{count}} ungelesene Nachricht",
     "unreadBadge_other": "{{count}} ungelesene Nachrichten",
+    "markedUnread": "Als ungelesen markiert",
     "loadingMessages": "Nachrichten werden geladen...",
     "loadingOlderMessages": "Ältere Nachrichten werden geladen...",
     "loadOlderMessagesError": "Ältere Nachrichten konnten nicht geladen werden. Zum erneuten Versuch nach oben scrollen.",
+    "loadOlderMessagesRetryHint": "Zum erneuten Versuch nach oben scrollen.",
+    "refreshMessagesError": "Nachrichten konnten nicht aktualisiert werden. Zum erneuten Versuch tippen.",
+    "refreshMessagesRetryHint": "Zum erneuten Versuch tippen.",
     "noMessagesInChat": "Noch keine Nachrichten. Sende die erste Nachricht, um zu beginnen!",
     "downloadDocument": "Dokument herunterladen",
     "actions": {
@@ -121,7 +129,6 @@
       "unknownType": "Unbekannter Typ"
     },
     "you": "Du",
-    "youPrefix": "Du: ",
     "yesterday": "Gestern",
     "attachTitle": "Datei/Bild senden",
     "emojiTitle": "Emoji auswählen",
@@ -167,6 +174,16 @@
       "backgroundColor": "Hintergrundfarbe",
       "font": "Schriftart",
       "fontDefault": "Standard",
+      "fonts": {
+        "system": "System",
+        "systemText": "Systemtext",
+        "script": "Schreibschrift",
+        "bold": "Fett",
+        "morningBreeze": "Morning Breeze",
+        "calistoga": "Calistoga",
+        "exo2": "Exo 2",
+        "courierPrime": "Courier Prime"
+      },
       "orLabel": "oder",
       "post": "Posten",
       "posted": "Status gepostet",
@@ -189,7 +206,8 @@
       "delete": "Nachricht konnte nicht gelöscht werden",
       "clickButton": "Schaltfläche konnte nicht angeklickt werden",
       "fileTooLarge": "Die Datei ist zu groß (max. 18 MB)",
-      "searchHitSessionNotReady": "Die Sitzung dieser Nachricht ist nicht verbunden"
+      "searchHitSessionNotReady": "Die Sitzung dieser Nachricht ist nicht verbunden",
+      "searchHitChatNotListed": "Der Chat dieser Nachricht wurde in der Liste nicht gefunden"
     },
     "loadMessagesError": "Nachrichten konnten nicht geladen werden. Prüfe die Serverprotokolle.",
     "messageStatus": {
@@ -198,6 +216,163 @@
       "delivered": "Zugestellt",
       "read": "Gelesen",
       "failed": "Fehlgeschlagen"
+    },
+    "today": "Heute",
+    "switchSession": "Sitzung wechseln",
+    "searchMessages": "Nachrichten durchsuchen",
+    "clearSearch": "Suche leeren",
+    "filters": {
+      "label": "Chats filtern",
+      "all": "Alle",
+      "unread": "Ungelesen",
+      "direct": "1:1-Chats",
+      "groups": "Gruppen",
+      "unknown": "Unbekannt"
+    },
+    "noFilterResults": "Keine Chats für diesen Filter",
+    "contactInfo": "Kontaktinfo",
+    "moreActions": "Weitere Aktionen",
+    "copyChatId": "Chat-ID kopieren",
+    "chatIdCopied": "Chat-ID kopiert",
+    "closeChat": "Chat schließen",
+    "phone": "Telefonnummer",
+    "chatId": "Chat-ID",
+    "newChat": {
+      "title": "Neuer Chat",
+      "searchPlaceholder": "Name oder Nummer mit Ländervorwahl",
+      "startWithNumber": "Chat mit {{number}} starten",
+      "contacts": "Kontakte",
+      "noContacts": "Keine Kontakte gefunden",
+      "loadingContacts": "Kontakte werden geladen...",
+      "contactsError": "Kontakte konnten nicht geladen werden",
+      "checking": "Nummer wird geprüft...",
+      "notOnWhatsApp": "{{number}} ist nicht bei WhatsApp registriert",
+      "checkFailed": "Nummer konnte nicht geprüft werden",
+      "numberHint": "Bitte Nummern mit Ländervorwahl eingeben, z. B. +49 170 1234567"
+    },
+    "newGroup": {
+      "title": "Neue Gruppe",
+      "namePlaceholder": "Gruppenname",
+      "participantsPlaceholder": "Teilnehmer suchen oder Nummer eingeben",
+      "addNumber": "{{number}} hinzufügen",
+      "selected": "{{count}} ausgewählt",
+      "create": "Gruppe erstellen",
+      "created": "Gruppe „{{name}}“ erstellt",
+      "createFailed": "Gruppe konnte nicht erstellt werden",
+      "removeParticipant": "{{name}} entfernen"
+    },
+    "sessionPicker": {
+      "searchPlaceholder": "Sitzung suchen...",
+      "noMatch": "Keine passende Sitzung",
+      "addTitle": "Weitere Nummer koppeln",
+      "addHint": "Sitzung anlegen und per QR-Code verbinden"
+    },
+    "group": {
+      "info": "Gruppeninfo",
+      "leave": "Gruppe verlassen",
+      "leaveConfirm": "Die Gruppe „{{name}}“ verlassen?",
+      "left": "„{{name}}“ verlassen",
+      "leaveFailed": "Gruppe konnte nicht verlassen werden",
+      "editTitle": "Gruppe bearbeiten",
+      "tabInfo": "Info",
+      "tabParticipants": "Teilnehmer",
+      "managedBy": "Verwaltung über {{session}}",
+      "notAdmin": "Kein Admin über {{session}}",
+      "name": "Gruppenname",
+      "picture": "Gruppenbild",
+      "pictureHint": "Klicke auf dieses Feld, um ein neues Gruppenbild auszuwählen.",
+      "readOnlyHint": "Nur Gruppen-Admins können diese Gruppe ändern.",
+      "description": "Beschreibung",
+      "descriptionPlaceholder": "Gruppenbeschreibung (optional)",
+      "save": "Änderungen speichern",
+      "saved": "Gruppe aktualisiert",
+      "saveFailed": "Gruppe konnte nicht gespeichert werden",
+      "loadFailed": "Gruppeninfo konnte nicht geladen werden",
+      "participantCount": "Teilnehmer: {{count}}",
+      "admin": "Admin",
+      "owner": "Ersteller",
+      "makeAdmin": "Zum Admin machen",
+      "removeAdmin": "Admin entfernen",
+      "remove": "Entfernen",
+      "removeConfirm": "{{name}} aus der Gruppe entfernen?",
+      "add": "Hinzufügen",
+      "addPlaceholder": "Nummer mit Ländervorwahl hinzufügen",
+      "memberActionFailed": "Die Aktion ist fehlgeschlagen",
+      "leaveWarning": "Du erhältst danach keine Nachrichten mehr aus der Gruppe, und nur ein Gruppen-Admin kann dich wieder hinzufügen."
+    },
+    "rowActions": {
+      "actionsFor": "Aktionen für {{name}}",
+      "markUnread": "Als ungelesen markieren",
+      "markUnreadFailed": "Chat konnte nicht als ungelesen markiert werden",
+      "clear": "Chat leeren",
+      "clearConfirm": "Alle Nachrichten im Chat mit {{name}} löschen?",
+      "clearWarning": "Der Chat bleibt in der Liste. Das Gateway löscht auch seine gespeicherten Nachrichten samt Medien; exportiere den Verlauf vorher, wenn du ihn brauchst.",
+      "cleared": "Chat mit {{name}} geleert",
+      "clearFailed": "Chat konnte nicht geleert werden",
+      "delete": "Chat löschen",
+      "deleteConfirm": "Den Chat mit {{name}} löschen?",
+      "deleteWarning": "Der Chat verschwindet aus der Liste, und das Gateway löscht seine gespeicherten Nachrichten samt Medien.",
+      "deleted": "Chat mit {{name}} gelöscht",
+      "deleteFailed": "Chat konnte nicht gelöscht werden",
+      "saveContact": "Kontakt speichern",
+      "renameContact": "Kontakt umbenennen",
+      "firstName": "Vorname",
+      "lastName": "Nachname (optional)",
+      "contactSaved": "Kontakt gespeichert",
+      "contactSaveFailed": "Kontakt konnte nicht gespeichert werden",
+      "pin": "Chat anheften",
+      "unpin": "Chat lösen",
+      "pinFailed": "Chat konnte nicht angeheftet werden. WhatsApp erlaubt höchstens drei angeheftete Chats.",
+      "unpinFailed": "Chat konnte nicht gelöst werden",
+      "pinnedLabel": "Angeheftet",
+      "mute": "Stummschalten",
+      "unmute": "Stummschaltung aufheben",
+      "mutedLabel": "Stummgeschaltet",
+      "muteTitle": "„{{name}}“ stummschalten",
+      "muteHint": "Die anderen Teilnehmer erfahren nicht, dass du den Chat stummgeschaltet hast. Wirst du erwähnt, wirst du trotzdem benachrichtigt.",
+      "muteFailed": "Benachrichtigungen konnten nicht geändert werden",
+      "archive": "Chat archivieren",
+      "unarchive": "Chat aus dem Archiv holen",
+      "archived": "Chat archiviert",
+      "unarchived": "Chat aus dem Archiv geholt",
+      "archiveFailed": "Archiv konnte nicht geändert werden",
+      "archivedEntry": "Archiviert",
+      "archivedTitle": "Archivierte Chats",
+      "archiveEmpty": "Keine archivierten Chats",
+      "declined": "WhatsApp hat die Änderung abgelehnt.",
+      "block": "Kontakt blockieren",
+      "unblock": "Kontakt entsperren",
+      "blockConfirm": "{{name}} blockieren?",
+      "blockWarning": "Blockierte Kontakte können dich nicht mehr anrufen und dir keine Nachrichten mehr senden.",
+      "blocked": "{{name}} blockiert",
+      "unblocked": "{{name}} entsperrt",
+      "blockFailed": "Blockierung konnte nicht geändert werden",
+      "muteFor": {
+        "8h": "8 Stunden",
+        "1w": "1 Woche",
+        "always": "Immer"
+      },
+      "saveContactUnavailable": "Braucht eine bekannte Telefonnummer: Dieser Chat hat nur eine Datenschutz-ID (@lid)."
+    },
+    "slash": {
+      "title": "Schnellantworten",
+      "hint": "Enter fügt die markierte Vorlage ein. Senden, wenn sie fertig ist.",
+      "placeholder": "Nachricht oder /vorlage…",
+      "empty": "Keine passende Vorlage",
+      "needsVars": "Fülle die Platzhalter der Vorlage aus, bevor du sendest.",
+      "loading": "Vorlagen werden geladen… Enter wartet, bis sie da sind.",
+      "loadError": "Vorlagen konnten nicht geladen werden",
+      "close": "Vorlagenliste schließen",
+      "more": "Weitere Vorlagen passen. Tippe weiter, um die Liste einzugrenzen."
+    },
+    "roomSearch": {
+      "title": "Nachrichten suchen",
+      "placeholder": "Suchen",
+      "date": "Zu Datum springen",
+      "clearDate": "Datum leeren",
+      "noDateHits": "Keine geladenen Nachrichten an diesem Tag",
+      "notLoaded": "Älter als die in diesem Chat geladenen Nachrichten. Im Chat nach oben scrollen, um ältere Nachrichten zu laden.",
+      "open": "Im Chat suchen"
     }
   },
   "errorBoundary": {
@@ -263,9 +438,7 @@
   },
   "sessionStatus": {
     "created": "Neu",
-    "idle": "Inaktiv",
     "initializing": "Wird gestartet...",
-    "connecting": "Verbindung wird hergestellt...",
     "qr_ready": "QR-Code scannen",
     "ready": "Verbunden",
     "disconnected": "Getrennt",
@@ -287,7 +460,8 @@
     },
     "empty": {
       "title": "Keine Sitzungen gefunden",
-      "description": "Erstelle eine neue Sitzung, um zu beginnen"
+      "description": "Erstelle eine neue Sitzung, um zu beginnen",
+      "filtered": "Keine Sitzung passt zur Suche oder zum Statusfilter."
     },
     "create": {
       "title": "Neue Sitzung erstellen",
@@ -347,7 +521,7 @@
       "configured": "{{host}} ({{type}})",
       "noProxy": "Kein Proxy konfiguriert",
       "hasCredentials": "Zugangsdaten sind gespeichert, werden aber nicht angezeigt. Gib eine vollständige URL ein, um sie zu ändern.",
-      "hint": "Änderungen gelten ab dem nächsten Sitzungsstart, nicht für eine laufende Verbindung. Der Proxy muss echt und erreichbar sein: Ein nicht erreichbarer Wert blockiert die QR-Zustellung, und der Start gibt 504 zurück.",
+      "hint": "Änderungen gelten ab dem nächsten Sitzungsstart, nicht für eine laufende Verbindung. Der Proxy muss echt und erreichbar sein: Ein nicht erreichbarer Wert blockiert die QR-Zustellung. Unter whatsapp-web.js gibt der Start 504 zurück, unter Baileys gelingt der Start und die Sitzung versucht es weiter.",
       "createHint": "Nur nötig, wenn dein Netzwerk WhatsApp nicht direkt erreichen kann. Muss ein echter, erreichbarer Proxy sein.",
       "invalidUrl": "Gib eine gültige http-, https-, socks4- oder socks5-Proxy-URL ein.",
       "saveSuccessTitle": "Proxy gespeichert",
@@ -395,14 +569,14 @@
     "unlink": {
       "title": "Gerät trennen",
       "message": "Sitzung <strong>\"{{name}}\"</strong> vom WhatsApp-Konto trennen?",
-      "warning": "WhatsApp entfernt dieses Gerät aus den verknüpften Geräten des Kontos und die Sitzung wird beendet. Für eine erneute Verbindung ist ein neuer QR-Code oder Kopplungscode erforderlich. Um auch alle lokalen Daten zu löschen, löschen Sie die Sitzung anschließend.",
+      "warning": "WhatsApp entfernt dieses Gerät aus den verknüpften Geräten des Kontos und die Sitzung wird beendet. Für eine erneute Verbindung ist ein neuer QR-Code oder Kopplungscode erforderlich. Um auch alle lokalen Daten zu löschen, lösche die Sitzung anschließend.",
       "confirm": "Trennen",
       "successTitle": "Gerät getrennt",
       "success": "Trennung abgeschlossen: Das Gerät wurde abgemeldet und die lokalen Sitzungsdaten wurden gelöscht. Zum erneuten Verbinden ist ein neuer QR-Scan oder Kopplungscode erforderlich.",
       "failedTitle": "Trennen fehlgeschlagen",
       "failed": "Die Sitzung konnte nicht getrennt werden.",
       "incompleteTitle": "Trennung unvollständig",
-      "incomplete": "Die Sitzung wurde lokal beendet, aber der Abmeldevorgang ist unvollständig — das Gerät ist möglicherweise noch verknüpft. Starten Sie die Sitzung und wiederholen Sie die Trennung."
+      "incomplete": "Die Sitzung wurde lokal beendet, aber der Abmeldevorgang ist unvollständig — das Gerät ist möglicherweise noch verknüpft. Starte die Sitzung und wiederhole die Trennung."
     },
     "pairing": {
       "tabQr": "QR-Code",
@@ -425,13 +599,15 @@
     },
     "start": {
       "teardownPendingTitle": "Sitzung wird gestartet",
-      "teardownPending": "Ein Anmeldedatenabbau für diese Sitzung läuft noch. Warten Sie einen Moment und versuchen Sie es erneut.",
+      "teardownPending": "Ein Anmeldedatenabbau für diese Sitzung läuft noch. Warte einen Moment und versuche es erneut.",
       "errorTitle": "Start fehlgeschlagen"
     },
     "restriction": {
       "reachout_timelock": "Neue Chats blockiert",
       "tos_block": "Von WhatsApp gesperrt",
       "proxy_block": "Verbindung gesperrt",
+      "passkey_required": "Passkey erforderlich",
+      "passkey_required_note": "WhatsApp hat einen Passkey verlangt, um dieses Gerät zu verknüpfen. OpenWA kann diese Anfrage nicht beantworten, daher schließt ein neuer Versuch mit einem neuen Code die Verknüpfung nicht ab.",
       "until": "bis {{date}}"
     }
   },
@@ -446,15 +622,19 @@
     "selectSession": "Sitzung auswählen...",
     "session": "Sitzung",
     "events": "Ereignisse",
+    "noEvents": "Wähle mindestens ein Ereignis aus.",
+    "urlInvalid": "Gib eine vollständige http://- oder https://-Adresse ein, z. B. https://example.com/webhook.",
     "available": "Verfügbare Ereignisse",
     "saveChanges": "Änderungen speichern",
     "filters": {
       "title": "Filter (optional)",
       "hint": "Wird nur ausgelöst, wenn alle Bedingungen erfüllt sind. Gilt für Nachrichtenereignisse.",
+      "incomplete": "Gib jeder Filterbedingung einen Wert und verwende höchstens 20 Bedingungen, 100 Werte pro Bedingung, 128 Zeichen pro ID und 1000 Zeichen Text.",
       "badge": "{{count}} Filter",
       "badge_other": "{{count}} Filter",
       "addCondition": "Bedingung hinzufügen",
       "removeCondition": "Bedingung entfernen",
+      "removeValue": "{{value}} entfernen",
       "caseSensitive": "Groß-/Kleinschreibung beachten",
       "contactPlaceholder": "Nummer oder WhatsApp-ID...",
       "textPlaceholder": "Abzugleichender Text...",
@@ -484,11 +664,9 @@
       "valueLabel": "Filterwert"
     },
     "columns": {
-      "url": "URL",
       "events": "Ereignisse",
       "session": "Sitzung",
-      "status": "Status",
-      "actions": "Aktionen"
+      "status": "Status"
     },
     "empty": {
       "title": "Keine Webhooks konfiguriert",
@@ -506,6 +684,7 @@
       "updateFailed": "Webhook konnte nicht aktualisiert werden: {{message}}",
       "testOk": "Webhook-Test erfolgreich! Status: {{status}}",
       "testFailed": "Webhook-Test fehlgeschlagen: {{message}}",
+      "testStatus": "der Empfänger antwortete mit HTTP {{status}}",
       "testError": "Webhook konnte nicht getestet werden: {{message}}"
     },
     "actions": {
@@ -517,6 +696,7 @@
       "message.received": "Wenn eine Nachricht empfangen wird",
       "message.sent": "Wenn eine Nachricht gesendet wird",
       "message.ack": "Wenn sich der Zustell- oder Lesestatus einer Nachricht ändert",
+      "message.receipt": "Jeder Empfänger, der eine von dir gesendete Gruppen- oder Statusnachricht erhält, liest oder abspielt (nur Baileys; nicht in * enthalten)",
       "message.failed": "Wenn eine ausgehende Nachricht nicht zugestellt werden kann",
       "message.revoked": "Wenn eine Nachricht für alle gelöscht wird",
       "message.reaction": "Wenn eine Reaktion hinzugefügt, geändert oder entfernt wird",
@@ -528,16 +708,45 @@
       "session.reconnect_loop": "Wenn eine Sitzung wiederholt nicht neu verbinden kann",
       "session.restriction": "Wenn WhatsApp das Konto einschränkt oder eine Einschränkung aufhebt",
       "presence.update": "Wenn ein abonnierter Chat online geht, tippt oder offline geht",
+      "event.response": "Wenn ein Gast auf eine WhatsApp-Veranstaltung antwortet (Zusage, Absage, Vielleicht) (nur Baileys)",
+      "poll.vote": "Wenn jemand bei einer Umfrage Optionen auswählt oder abwählt",
       "group.join": "Wenn Teilnehmer einer Gruppe beitreten oder hinzugefügt werden",
       "group.leave": "Wenn Teilnehmer eine Gruppe verlassen oder entfernt werden",
       "group.update": "Wenn sich Name, Beschreibung oder Einstellungen einer Gruppe ändern",
       "group.join_request": "Wenn jemand den Beitritt zu einer Gruppe anfragt, die diese Sitzung verwaltet",
       "call.received": "Wenn ein eingehender Anruf zu klingeln beginnt",
-      "call.accepted": "Wenn ein Anruf angenommen wird",
-      "call.rejected": "Wenn ein Anruf abgelehnt wird",
-      "call.missed": "Wenn ein Anruf unbeantwortet bleibt",
+      "call.accepted": "Wenn ein Anruf angenommen wird (nur Baileys)",
+      "call.rejected": "Wenn ein Anruf abgelehnt wird (nur Baileys)",
+      "call.missed": "Wenn ein Anruf unbeantwortet bleibt (nur Baileys)",
       "status.received": "Wenn ein Kontakt einen Status veröffentlicht",
-      "all": "Alle Ereignisse"
+      "all": "Alle Ereignisse außer message.receipt, das ausdrücklich genannt werden muss"
+    },
+    "auth": {
+      "title": "Zustellungsauthentifizierung",
+      "hint": "Optional. Gespeicherte Werte werden nach dem Speichern nie wieder angezeigt.",
+      "editHint": "Das gespeicherte Geheimnis und die Header werden nie angezeigt. Lass diesen Abschnitt unverändert, um sie zu behalten.",
+      "secret": "Signaturgeheimnis",
+      "secretHint": "16 bis 255 Zeichen. Jede Zustellung trägt eine HMAC-SHA256-Signatur im Header X-OpenWA-Signature.",
+      "secretKeepPlaceholder": "Leer lassen, um das aktuelle Geheimnis zu behalten",
+      "generateSecret": "Generieren",
+      "copySecret": "Kopieren",
+      "secretCopied": "Signaturgeheimnis kopiert",
+      "removeSecret": "Zustellungen nicht mehr signieren (Geheimnis entfernen)",
+      "headers": "Benutzerdefinierte Header",
+      "headerName": "Header-Name",
+      "headerValue": "Header-Wert",
+      "addHeader": "Header hinzufügen",
+      "removeHeader": "Header entfernen",
+      "replaceHeaders": "Benutzerdefinierte Header ersetzen",
+      "replaceHint": "Diese Zeilen ersetzen alle gespeicherten Header. Ohne Zeilen werden die gespeicherten Header entfernt.",
+      "errors": {
+        "headerName": "Header-Namen dürfen nur Buchstaben, Ziffern und Bindestriche enthalten.",
+        "headerValue": "Header-Werte sind auf 1024 Zeichen begrenzt, ohne Steuerzeichen und ohne Zeichen außerhalb von Latin-1.",
+        "headerReserved": "Content-Type, User-Agent, X-OpenWA-* und Verbindungs-Header setzt das Gateway selbst; sie können nicht verwendet werden.",
+        "headerDuplicate": "Jeder Header-Name darf nur einmal vorkommen.",
+        "tooMany": "Höchstens 50 benutzerdefinierte Header sind erlaubt.",
+        "secretLength": "Das Signaturgeheimnis muss 16 bis 255 Zeichen lang sein."
+      }
     }
   },
   "templates": {
@@ -571,6 +780,7 @@
     },
     "empty": {
       "title": "Keine Vorlagen gespeichert",
+      "noMatch": "Keine Vorlagen entsprechen deiner Suche.",
       "description": "Erstelle eine wiederverwendbare Vorlage, um häufige Antworten und Benachrichtigungen schneller zu versenden.",
       "noSessionsTitle": "Keine Sitzungen verfügbar",
       "noSessionsDesc": "Erstelle eine WhatsApp-Sitzung, bevor du Vorlagen hinzufügst.",
@@ -596,7 +806,9 @@
     "modalTitle": "API-Schlüssel erstellen",
     "createdTitle": "API-Schlüssel erstellt",
     "createdHint": "Kopiere diesen Schlüssel jetzt. Du kannst ihn später nicht erneut anzeigen.",
+    "copyKey": "Schlüssel kopieren",
     "namePlaceholder": "z. B. Produktionsschlüssel",
+    "nameTooShort": "Verwende mindestens 3 Zeichen.",
     "rolesTitle": "Rollenübersicht",
     "roles": {
       "admin": "Administrator",
@@ -615,11 +827,13 @@
       "status": "Status",
       "lastUsed": "Zuletzt verwendet",
       "actions": "Aktionen",
-      "sessions": "Sitzungen"
+      "sessions": "Sitzungen",
+      "restrictions": "Einschränkungen"
     },
     "statuses": {
       "active": "Aktiv",
-      "revoked": "Widerrufen"
+      "revoked": "Widerrufen",
+      "expired": "Abgelaufen"
     },
     "empty": {
       "title": "Keine API-Schlüssel erstellt",
@@ -631,27 +845,55 @@
     "confirm": {
       "deleteTitle": "API-Schlüssel löschen",
       "revokeTitle": "API-Schlüssel widerrufen",
-      "deleteMessage": "Möchtest du <strong>{{name}}</strong> wirklich dauerhaft löschen? Diese Aktion kann nicht rückgängig gemacht werden.",
-      "revokeMessage": "Möchtest du <strong>{{name}}</strong> wirklich widerrufen? Der Schlüssel funktioniert anschließend nicht mehr.",
+      "deleteMessage": "Möchtest du <name/> wirklich dauerhaft löschen? Diese Aktion kann nicht rückgängig gemacht werden.",
+      "revokeMessage": "Möchtest du <name/> wirklich widerrufen? Der Schlüssel funktioniert anschließend nicht mehr.",
+      "signedIn": "Dieses Dashboard ist mit diesem Schlüssel angemeldet. Wenn du ihn widerrufst oder löschst, wirst du abgemeldet.",
       "delete": "Löschen",
       "revoke": "Widerrufen"
     },
     "actions": {
-      "copy": "Kopieren",
       "revoke": "Widerrufen",
       "delete": "Löschen",
-      "editSessions": "Sitzungen bearbeiten"
+      "edit": "Zugriff bearbeiten"
     },
     "sessions": {
       "label": "Sitzungszugriff",
-      "hint": "Wählen Sie die Sitzungen, die dieser Schlüssel nutzen darf.",
+      "hint": "Wähle die Sitzungen, die dieser Schlüssel nutzen darf.",
       "all": "Alle Sitzungen",
       "empty": "Noch keine Sitzungen. Dieser Schlüssel kann auf alle zugreifen, sobald welche existieren.",
       "restricted": "{{count}} ausgewählt",
-      "editTitle": "Sitzungszugriff bearbeiten",
       "save": "Speichern",
       "choose": "Sitzungen wählen",
       "leaveAll": "Für alle Sitzungen belassen"
+    },
+    "edit": {
+      "title": "Schlüsselzugriff bearbeiten",
+      "signedIn": "Dieses Dashboard ist mit diesem Schlüssel angemeldet. Wenn du Rolle, IP-Adressen, Chats oder Ablauf änderst, kannst du abgemeldet werden."
+    },
+    "restrictions": {
+      "none": "Keine",
+      "ips": "IPs: {{count}}",
+      "chats": "Chats: {{count}}",
+      "expires": "Läuft ab am {{date}}",
+      "expired": "Abgelaufen am {{date}}"
+    },
+    "ips": {
+      "label": "Erlaubte IP-Adressen (optional)",
+      "hint": "Eine IP-Adresse oder ein CIDR-Bereich pro Zeile. Leer lassen, um jede Adresse zuzulassen.",
+      "invalid": "Keine IPv4-Adresse und kein CIDR-Bereich: {{value}}"
+    },
+    "chats": {
+      "label": "Chat-Zugriff (optional)",
+      "hint": "Ein Chat pro Zeile: eine Gruppen-ID mit @g.us, eine Kontakt-ID mit @c.us oder @lid oder eine Telefonnummer. Leer lassen für alle Chats. Ein auf Chats beschränkter Schlüssel kann nur die für solche Schlüssel freigegebenen Routen nutzen; sein Zugriff über den Events-WebSocket und MCP bleibt auf diese Chats beschränkt.",
+      "lidHint": "Ein @lid-Eintrag lässt auch die Telefonnummer zu, die ihm gerade zugeordnet ist. Geht diese Nummer an jemand anderen über, erreicht dieser Schlüssel auch diese Person: Prüfe den Schlüssel, wenn ein Kontakt seine Nummer wechselt.",
+      "invalid": "Keine Chat-ID und keine Telefonnummer: {{value}}",
+      "tooMany": "Zu viele Chats ({{count}}): Ein Schlüssel darf höchstens {{max}} auflisten."
+    },
+    "expiry": {
+      "label": "Läuft ab am (optional)",
+      "hint": "In der Zeitzone dieses Browsers. Leer lassen für einen Schlüssel, der nie abläuft.",
+      "clear": "Ablauf entfernen",
+      "invalid": "Datum und Uhrzeit vollständig eingeben, höchstens bis zum Jahr 9999, oder das Feld leeren, damit der Schlüssel nie abläuft."
     }
   },
   "logs": {
@@ -781,6 +1023,7 @@
     "groupsSentSummary": "{{sent}}/{{total}} gesendet",
     "groupSendCancelled": "{{count}}, abgebrochen",
     "groupSendStopped": "{{count}}, gestoppt nach HTTP {{status}}",
+    "groupSendStoppedNoAnswer": "{{count}}, gestoppt: das Gateway hat nicht geantwortet",
     "response": {
       "timestamp": "Zeitstempel",
       "messageId": "Nachrichten-ID",
@@ -791,6 +1034,7 @@
     },
     "sendFailed": "Nachricht konnte nicht gesendet werden",
     "notOnWhatsApp": "Diese Nummer ist nicht bei WhatsApp registriert",
+    "tooLong": "Mehr als {{max}} Ziffern sind keine einzelne Telefonnummer. Gib eine Nummer ein.",
     "batch": {
       "status": {
         "pending": "Ausstehend",
@@ -802,6 +1046,124 @@
       "progress": "{{sent}} von {{total}} gesendet · {{failed}} fehlgeschlagen · {{pending}} ausstehend",
       "cancel": "Batch abbrechen",
       "cancelling": "Wird abgebrochen..."
+    }
+  },
+  "numberChecker": {
+    "subtitle": "Unbemerkt prüfen, ob Telefonnummern ein aktives WhatsApp-Konto haben, ohne Nachrichten zu senden",
+    "zeroMessages": "Keine Nachrichten gesendet",
+    "noSession": {
+      "title": "Keine aktive WhatsApp-Sitzung verbunden.",
+      "desc": "Zum Prüfen von Telefonnummern benötigt OpenWA mindestens eine authentifizierte Sitzung.",
+      "goToSessions": "Zu den Sitzungen"
+    },
+    "tabs": {
+      "single": "Einzelprüfung",
+      "bulk": "Massenprüfung"
+    },
+    "session": {
+      "label": "WhatsApp-Sitzung",
+      "none": "Keine einsatzbereite Sitzung verfügbar",
+      "hint": "Abfragen laufen über dieses verbundene WhatsApp-Konto."
+    },
+    "single": {
+      "title": "Einzelnes Konto prüfen",
+      "phoneLabel": "Telefonnummer",
+      "phonePlaceholder": "z. B. 919876543210 oder 6281234567890",
+      "check": "Prüfen",
+      "checking": "Wird geprüft...",
+      "tooLong": "Mehr als {{max}} Ziffern sind keine einzelne Telefonnummer. Prüfe jeweils eine Nummer.",
+      "autoPrefix": "<strong>+91</strong> bei 10-stelligen Nummern automatisch voranstellen (12-stellige Nummern bleiben unverändert)",
+      "silent": "<strong>Völlig unbemerkt:</strong> Diese Abfrage geht direkt an das Registrierungsverzeichnis von WhatsApp. Der Kontakt erhält keine Benachrichtigung, keinen Ton und keine Nachricht.",
+      "resultTitle": "Prüfergebnis",
+      "querying": "WhatsApp-Server werden abgefragt...",
+      "empty": "Gib eine Telefonnummer ein und klicke auf „Prüfen“, um den WhatsApp-Status zu sehen."
+    },
+    "preview": {
+      "prefixed": "Zu prüfende Nummer: <strong>+{{number}}</strong> (10 Ziffern → 91 automatisch vorangestellt)",
+      "kept": "Zu prüfende Nummer: <strong>+{{number}}</strong> (12 Ziffern → unverändert)",
+      "digits": "Zu prüfende Nummer: <strong>+{{number}}</strong> ({{digits}} Ziffern)"
+    },
+    "prefixHint": {
+      "single": "Stellt +91 vor 10-stellige Nummern und vor 11-stellige Nummern mit führender 0. Nummern mit + oder 00 bleiben wie eingegeben.",
+      "bulk": "Stellt +91 vor 10-stellige Nummern (z. B. 96...) und vor 11-stellige Nummern mit führender 0. Nummern mit + oder 00 bleiben wie eingegeben.",
+      "off": "Nummern werden wie eingegeben geprüft (nur Ziffern). Gib daher die Ländervorwahl mit an."
+    },
+    "result": {
+      "registered": "Bei WhatsApp registriert",
+      "notRegistered": "Nicht registriert",
+      "avatarAlt": "Avatar",
+      "status": "Status",
+      "active": "Aktives Konto",
+      "none": "Kein Konto gefunden",
+      "jid": "WhatsApp-JID",
+      "copyJid": "JID kopieren",
+      "copy": "Kopieren",
+      "copied": "Kopiert",
+      "checkedAt": "Geprüft um",
+      "openTester": "Zum Nachrichtentester"
+    },
+    "recent": {
+      "title": "Letzte Prüfungen",
+      "clear": "Verlauf löschen"
+    },
+    "table": {
+      "phone": "Telefonnummer",
+      "status": "WhatsApp-Status",
+      "id": "WhatsApp-ID",
+      "time": "Uhrzeit"
+    },
+    "status": {
+      "registered": "Registriert",
+      "unregistered": "Nicht registriert",
+      "notRegistered": "Nicht registriert",
+      "failed": "Fehlgeschlagen"
+    },
+    "bulk": {
+      "title": "Massenprüfung von Nummern",
+      "delayLabel": "Sichere Verzögerung zwischen Abfragen (ms)",
+      "delay1": "1000 ms / 1 Sek. (empfohlen)",
+      "delay2": "2000 ms / 2 Sek. (extra sicher)",
+      "delay3": "3000 ms / 3 Sek. (sicher für große Mengen)",
+      "delayHint": "Wartet zwischen den Abfragen, um unter dem Anfragelimit des Gateways zu bleiben (standardmäßig 100 pro Minute). Die Prüfung stoppt, sobald das Gateway weitere Abfragen ablehnt.",
+      "countryRule": "Regel für die Ländervorwahl",
+      "autoPrefix": "<strong>+91</strong> (Indien) bei 10-stelligen Nummern automatisch voranstellen",
+      "numbersLabel": "Zu prüfende Nummern (eine pro Zeile oder durch Kommas getrennt)",
+      "numbersHint": "Füge Telefonnummern mit Ländervorwahl ein, eine pro Zeile oder durch Kommas getrennt. Bis zu {{max}} Nummern pro Durchlauf.",
+      "parsed": "<strong>{{count}}</strong> eindeutige Nummer erkannt",
+      "parsed_other": "<strong>{{count}}</strong> eindeutige Nummern erkannt",
+      "tenDigitAdded": "({{ten}} zehnstellige → +91 ergänzt)",
+      "tenDigitAddedPreserved": "({{ten}} zehnstellige → +91 ergänzt, {{twelve}} zwölfstellige unverändert)",
+      "tooMany": "Zu viele Nummern: {{parsed}} erkannt, höchstens {{max}} pro Durchlauf. Entferne {{excess}} davon, um zu starten.",
+      "tooLong": "Ausgelassen, mehr als {{max}} Ziffern (keine einzelne Nummer): {{count}}. Jede Nummer in eine eigene Zeile.",
+      "start": "Batch-Prüfung starten",
+      "stop": "Prüfung stoppen",
+      "export": "Ergebnisse exportieren (CSV)",
+      "exportHint": "Die Datei enthält jede Ziffer. Eine Tabellenkalkulation zeigt lange Nummern eventuell als 9.19612E+11 an oder entfernt eine führende Null; importiere die Datei und stelle die Spalte Phone Number auf Text, damit die Nummern unverändert bleiben.",
+      "stoppedTitle": "Batch gestoppt",
+      "checked": "Geprüft",
+      "remaining": "Verbleibend",
+      "all": "Alle"
+    },
+    "stopped": {
+      "reason409": "Die Sitzung ist nicht verbunden",
+      "reason429": "Das Anfragelimit des Gateways wurde erreicht",
+      "reason503": "WhatsApp hat eine Abfrage nicht beantwortet",
+      "reasonReloading": "WhatsApp Web lädt seine Seite neu",
+      "reasonOther": "Das Gateway hat eine Abfrage abgelehnt",
+      "partial": "{{reason}} (HTTP {{status}}). Gestoppt bei Nummer {{attempted}} von {{total}}; {{count}} Nummer wurde nicht geprüft. Versuche es später erneut.",
+      "partial_other": "{{reason}} (HTTP {{status}}). Gestoppt bei Nummer {{attempted}} von {{total}}; {{count}} Nummern wurden nicht geprüft. Versuche es später erneut.",
+      "noAnswer": "Das Gateway hat nicht geantwortet. Gestoppt bei Nummer {{attempted}} von {{total}}. Versuche es später erneut.",
+      "last": "{{reason}} (HTTP {{status}}). Die letzte Abfrage ist fehlgeschlagen. Versuche es später erneut."
+    },
+    "toast": {
+      "enterNumber": "Bitte gib eine Telefonnummer zum Prüfen ein.",
+      "noSession": "Keine einsatzbereite WhatsApp-Sitzung verfügbar.",
+      "checkFailed": "Prüfung fehlgeschlagen",
+      "unknownError": "Unbekannter Fehler bei der Abfrage",
+      "lookupFailed": "Abfrage fehlgeschlagen",
+      "enterNumbers": "Bitte gib gültige Telefonnummern ein (eine pro Zeile oder durch Kommas getrennt).",
+      "completed": "Prüfung von {{count}} Nummer abgeschlossen.",
+      "completed_other": "Prüfung von {{count}} Nummern abgeschlossen."
     }
   },
   "infrastructure": {
@@ -826,7 +1188,7 @@
       "sslRejectUnauthorized": "SSL-Zertifikat überprüfen",
       "sslRejectUnauthorizedDesc": "Selbstsignierte oder ungültige Zertifikate ablehnen. Bei verwaltetem PostgreSQL mit selbstsignierten Zertifikaten deaktivieren (Supabase, Heroku, Render, Railway).",
       "migrationsTitle": "Datenbankmigrationen",
-      "migrationsStatus": "Das Schema wird automatisch mit TypeORM synchronisiert",
+      "migrationsStatus": "Ausstehende Migrationen werden beim Start automatisch angewendet",
       "migrationsHint": "Migrationen werden automatisch verwaltet. Verwende die CLI für manuelle Migrationen."
     },
     "engine": {
@@ -849,7 +1211,7 @@
     "redis": {
       "title": "Redis",
       "enable": "Redis aktivieren",
-      "enableDesc": "Erforderlich für Caching, Sitzungsspeicherung und BullMQ-Warteschlangen",
+      "enableDesc": "Wird für Caching, BullMQ-Warteschlangen, Rate-Limit-Zähler und die WebSocket-Verteilung über mehrere Knoten verwendet",
       "useBuiltIn": "Integrierten Redis-Container verwenden",
       "builtInDesc": "OpenWA verwaltet einen Redis-Container für dich",
       "queueTitle": "BullMQ-Warteschlangensystem aktivieren",
@@ -861,7 +1223,7 @@
       "failed": "Fehlgeschlagen",
       "viewBullMq": "BullMQ-Dashboard ansehen",
       "disabledTitle": "Redis ist deaktiviert",
-      "disabledDesc": "Aktiviere Redis für Caching, Sitzungsspeicherung und BullMQ-Nachrichtenwarteschlangen.",
+      "disabledDesc": "Aktiviere Redis für Caching, BullMQ-Nachrichtenwarteschlangen, Rate-Limit-Zähler und die WebSocket-Verteilung über mehrere Knoten.",
       "passwordOptional": "(optional)",
       "bullMqUrlCopied": "URL des BullMQ-Dashboards kopiert",
       "bullMqUrlHint": "Öffne es mit einem ADMIN-API-Schlüssel — ein Browser-Tab kann sich nicht authentifizieren."
@@ -889,14 +1251,19 @@
       "disabled": "Deaktiviert"
     },
     "envPinNote": "Durch die Umgebungsvariable {{name}} festgelegt — dies ist der aktuell verwendete Wert. Änderungen im Dashboard werden erst wirksam, wenn diese Variable entfernt wird.",
-    "pendingRestartNote": "Gespeichert, aber noch nicht übernommen — starten Sie den Server neu, damit diese Änderung wirksam wird.",
+    "envPinFlagNote": "Durch die Umgebungsvariable {{name}} festgelegt: Solange sie auf true steht und dieser Dienst verwendet wird, startet der integrierte Container bei jedem Serverstart, auch wenn dieser Schalter aus ist.",
+    "pendingRestartNote": "Gespeichert, aber noch nicht übernommen — starte den Server neu, damit diese Änderung wirksam wird.",
+    "pendingBuiltInNote": "Gespeichert, aber noch nicht übernommen: Der Server läuft derzeit mit einem externen Dienst, ein Neustart wechselt zum integrierten Container.",
+    "pendingExternalNote": "Gespeichert, aber noch nicht übernommen: Der Server läuft derzeit mit dem integrierten Container, ein Neustart wechselt zu einem externen Dienst.",
     "migration": {
       "title": "Achtung — dadurch wird das Daten-Backend geändert",
       "dbWarning": "Die neue Datenbank ist zunächst leer. Lade jetzt eine Sicherung deiner aktuellen Daten herunter, solange noch die alte Datenbank aktiv ist, und stelle sie nach dem Neustart wieder her.",
       "storageWarning": "Vorhandene Mediendateien werden nicht automatisch in das neue Speicher-Backend verschoben; sie verbleiben am bisherigen Speicherort.",
       "downloadBackup": "Zuerst Sicherung herunterladen",
       "backupTitle": "Datensicherung und Wiederherstellung",
-      "backupHint": "Exportiere vor dem Datenbankwechsel alle Daten als JSON und importiere sie anschließend wieder. Die Sicherung enthält Webhook-Geheimnisse und Proxy-Zugangsdaten im Klartext — speichere sie sicher und lösche sie nach der Wiederherstellung.",
+      "backupHint": "Exportiere vor dem Datenbankwechsel alle Daten als JSON und importiere sie anschließend wieder. Webhook-Signaturgeheimnisse, benutzerdefinierte Webhook-Header und Proxy-Zugangsdaten sind nicht enthalten; gib sie nach der Wiederherstellung erneut ein. Geheimnisse von Integrationsinstanzen werden standardmäßig weggelassen und nur einbezogen, wenn du die Option unten aktivierst.",
+      "includePluginSecrets": "Geheimnisse von Plugin-Instanzen einschließen",
+      "includePluginSecretsHint": "Enthält Ingress-Geheimnisse von Integrationen und geheime Plugin-Konfigurationsfelder im Klartext. Speichere die Datei sicher und lösche sie nach der Wiederherstellung.",
       "export": "Daten exportieren",
       "import": "Daten importieren",
       "exportFailed": "Daten konnten nicht exportiert werden",
@@ -915,13 +1282,15 @@
       "successTitle": "Server bereit",
       "errorTitle": "Neustart fehlgeschlagen",
       "idleDesc": "Die Konfiguration wurde in <code>.env.generated</code> gespeichert.<br/>Ein Serverneustart ist erforderlich, um die Änderungen anzuwenden.",
+      "stopsContainers": "Der Neustart stoppt außerdem diese integrierten Container, die mit ihren Daten erhalten bleiben und nicht gelöscht werden:",
       "later": "Später neu starten",
       "now": "Jetzt neu starten",
       "restartingMsg": "Server wird neu gestartet... {{count}} s",
       "checking": "Serverstatus wird geprüft...",
       "dontClose": "Bitte schließe dieses Fenster nicht",
       "successMsg": "Der Server ist wieder online! Die Seite wird automatisch neu geladen.",
-      "errorMsg": "Der Server hat nach 30 Sekunden nicht geantwortet. Prüfe die Docker-Protokolle und starte ihn manuell neu.",
+      "errorMsg": "Der Server hat nicht geantwortet. Prüfe die Docker-Protokolle und starte ihn manuell neu.",
+      "outcomeUnknown": "Der Proxy hat einen Fehler zurückgegeben, bevor der Server geantwortet hat. Ob der Neustart läuft, ist daher unklar; lade die Seite in einer Minute neu, um es zu prüfen.",
       "reload": "Seite neu laden"
     },
     "toasts": {
@@ -963,7 +1332,7 @@
     "config": {
       "title": "{{name}} konfigurieren",
       "noOptions": "Für dieses Plugin sind keine Konfigurationsoptionen verfügbar",
-      "uiHandshakeError": "Die Benutzeroberfläche zur Plugin-Konfiguration konnte nicht initialisiert werden. Verwende, sofern verfügbar, das Schemaformular unten.",
+      "uiHandshakeError": "Die Benutzeroberfläche zur Plugin-Konfiguration konnte nicht initialisiert werden.",
       "save": "Konfiguration speichern",
       "addItem": "Hinzufügen",
       "tabConfig": "Konfiguration",
@@ -981,8 +1350,8 @@
       "trustWarning": "Plugins laufen mit den vollen Prozessrechten des Gateways — die Sandbox fängt Abstürze ab, keinen Schadcode. Installiere nur Plugins, denen du vertraust.",
       "choose": "ZIP-Datei auswählen…",
       "tooLarge": "Die Datei überschreitet das Limit von 5 MB.",
-      "catalogHint": "Installieren Sie direkt aus dem OpenWA-Plugin-Katalog. Die .zip-Datei wird serverseitig durch den SSRF-Schutz abgerufen, dann validiert und in einer Sandbox ausgeführt.",
-      "catalogTeaser": "Sie suchen Plugins?",
+      "catalogHint": "Installiere direkt aus dem OpenWA-Plugin-Katalog. Die .zip-Datei wird serverseitig durch den SSRF-Schutz abgerufen, dann validiert und in einer Sandbox ausgeführt.",
+      "catalogTeaser": "Suchst du Plugins?",
       "catalogTeaserSuffix": "durchstöbert den offiziellen Marktplatz.",
       "tabCatalog": "Katalog",
       "tabUpload": ".zip hochladen"
@@ -994,11 +1363,12 @@
       "healthFail": "Funktionsprüfung fehlgeschlagen",
       "healthError": "Fehler bei der Funktionsprüfung",
       "savedTitle": "Konfiguration gespeichert",
-      "savedDesc": "Ein Serverneustart ist erforderlich, um die Änderungen anzuwenden.",
+      "savedDesc": "Änderungen werden ohne Serverneustart wirksam.",
       "saveFailed": "Speichern fehlgeschlagen",
       "installed": "Plugin installiert",
       "installFailed": "Installation fehlgeschlagen",
       "uninstalled": "Plugin deinstalliert",
+      "uninstalledWithWarning": "Plugin deinstalliert, mit Warnung",
       "uninstallFailed": "Deinstallation fehlgeschlagen",
       "enableFailedTitle": "Aktivierung fehlgeschlagen",
       "disableFailedTitle": "Deaktivierung fehlgeschlagen",
@@ -1090,7 +1460,7 @@
       "install": "Installieren",
       "installed": "Installiert",
       "noDownload": "Dieser Katalogeintrag hat keine Download-URL.",
-      "noMatch": "Keine Plugins entsprechen Ihrer Suche.",
+      "noMatch": "Keine Plugins entsprechen deiner Suche.",
       "searchPlaceholder": "Plugins suchen…",
       "update": "Aktualisieren",
       "updateAvailable": "Update verfügbar",
@@ -1099,7 +1469,7 @@
   },
   "search": {
     "placeholder": "Nachrichten durchsuchen…",
-    "results": "{{count}} Ergebnisse",
+    "loadMore": "Mehr anzeigen ({{shown}} von {{total}})",
     "empty": "Keine Nachrichten gefunden.",
     "error": "Suche fehlgeschlagen. Versuche es erneut.",
     "unavailable": "Die Suche ist nicht konfiguriert.",

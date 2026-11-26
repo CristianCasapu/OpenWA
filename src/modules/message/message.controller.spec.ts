@@ -1,13 +1,112 @@
 import { StreamableFile } from '@nestjs/common';
-import { RESPONSE_PASSTHROUGH_METADATA } from '@nestjs/common/constants';
+import { INTERCEPTORS_METADATA, RESPONSE_PASSTHROUGH_METADATA } from '@nestjs/common/constants';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { Server } from 'http';
+import { EventEmitter } from 'events';
+import { Readable } from 'stream';
 import { MessageController } from './message.controller';
 import { MessageService } from './message.service';
 import { BulkMessageService } from './bulk-message.service';
+import { ChatScopeService } from '../auth/chat-scope.service';
+import { SendIdempotencyInterceptor } from './idempotency/send-idempotency.interceptor';
+import { SendIdempotencyService } from './idempotency/send-idempotency.service';
+import { CHAT_SCOPED_KEY } from '../auth/decorators/auth.decorators';
+import type { ApiKey } from '../auth/entities/api-key.entity';
 import type { SendBulkMessageDto } from './dto/bulk-message.dto';
 import type { Response } from 'express';
+
+describe('MessageController - message-time selection', () => {
+  const getMessages = jest.fn().mockResolvedValue({ messages: [], total: 0, unknownTimestampTotal: 0 });
+  const controller = new MessageController(
+    { getMessages } as unknown as MessageService,
+    {} as unknown as BulkMessageService,
+    new ChatScopeService(),
+  );
+  beforeEach(() => getMessages.mockClear());
+
+  it('passes new HTTP options into the existing bounded list', async () => {
+    await controller.getMessages(
+      's1',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'false',
+      undefined,
+      '1000000.5',
+      '2000000',
+      'incoming',
+      'timestamp',
+    );
+    expect(getMessages).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({
+        since: 1000000.5,
+        until: 2000000,
+        direction: 'incoming',
+        orderBy: 'timestamp',
+        inlineMedia: false,
+      }),
+    );
+  });
+  it('passes the type and message reference filters into the list', async () => {
+    await controller.getMessages(
+      's1',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'image',
+      'wamid.ABC',
+    );
+    expect(getMessages).toHaveBeenCalledWith('s1', expect.objectContaining({ type: 'image', messageId: 'wamid.ABC' }));
+  });
+  it('rejects invalid selection before accessing storage', async () => {
+    await expect(
+      controller.getMessages(
+        's1',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        '2000',
+        '1000',
+      ),
+    ).rejects.toThrow('since');
+    expect(getMessages).not.toHaveBeenCalled();
+  });
+  it('keeps chat-restricted reads fenced even for new filters', async () => {
+    await expect(
+      controller.getMessages(
+        's1',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { allowedChats: ['1@c.us'] } as ApiKey,
+        '1000',
+        '2000',
+        'incoming',
+        'timestamp',
+      ),
+    ).rejects.toThrow();
+    expect(getMessages).not.toHaveBeenCalled();
+  });
+});
 
 /**
  * `getChatMedia` serves third-party bytes from the API origin. The route shape, the roles and the
@@ -16,10 +115,14 @@ import type { Response } from 'express';
  * controller passed every suite in the repo.
  */
 describe('MessageController — stored media download', () => {
-  const getChatMedia = jest.fn().mockResolvedValue({ buffer: Buffer.from('GIF89a'), mimetype: 'image/gif' });
+  // A fresh stream per call: the service hands over an opened file, which can be read once.
+  const getChatMedia = jest.fn(() =>
+    Promise.resolve({ stream: Readable.from([Buffer.from('GIF89a')]), size: 6, mimetype: 'image/gif' }),
+  );
   const controller = new MessageController(
     { getChatMedia } as unknown as MessageService,
     {} as unknown as BulkMessageService,
+    new ChatScopeService(),
   );
 
   /**
@@ -64,7 +167,8 @@ describe('MessageController — stored media download', () => {
     const body = await controller.getChatMedia('session-1', '628123@c.us', 'msg-1', res);
 
     expect(body).toBeInstanceOf(StreamableFile);
-    expect(body.getStream().read()).toEqual(Buffer.from('GIF89a'));
+    expect(body.getHeaders().length).toBe(6);
+    expect(Buffer.concat(await body.getStream().toArray())).toEqual(Buffer.from('GIF89a'));
   });
 });
 
@@ -78,6 +182,7 @@ describe('MessageController - inlineMedia is opt-out', () => {
   const controller = new MessageController(
     { getMessages } as unknown as MessageService,
     {} as unknown as BulkMessageService,
+    new ChatScopeService(),
   );
 
   const inlineMediaFor = async (raw?: string): Promise<boolean> => {
@@ -118,6 +223,180 @@ describe('MessageController - inlineMedia is opt-out', () => {
 });
 
 /**
+ * A key restricted to selected chats reads stored history only for a chat it names: the guard fences
+ * the ?chatId= it sends, and the handler refuses the same key when it names none, which the service
+ * would otherwise read as every chat in the session.
+ */
+describe('MessageController - stored history for a chat-restricted key', () => {
+  const getMessages = jest.fn().mockResolvedValue({ messages: [], total: 0 });
+  const controller = new MessageController(
+    { getMessages } as unknown as MessageService,
+    {} as unknown as BulkMessageService,
+    new ChatScopeService(),
+  );
+  const restricted = { allowedChats: ['1@c.us'] } as ApiKey;
+  const list = (chatId: string | undefined, apiKey?: ApiKey) =>
+    controller.getMessages('s1', chatId, undefined, undefined, undefined, undefined, undefined, apiKey);
+
+  beforeEach(() => getMessages.mockClear());
+
+  it('is fenced', () => {
+    expect(
+      Reflect.getMetadata(
+        CHAT_SCOPED_KEY,
+        Object.getOwnPropertyDescriptor(MessageController.prototype, 'getMessages')!.value as object,
+      ),
+    ).toBe('fenced');
+  });
+
+  it.each([undefined, ''])('refuses a restricted key with chatId %p before reading', async chatId => {
+    await expect(list(chatId, restricted)).rejects.toThrow('chatId is required for a key restricted to selected chats');
+    expect(getMessages).not.toHaveBeenCalled();
+  });
+
+  it('reads the named chat for a restricted key, passing chatId through as sent', async () => {
+    await list('1@c.us', restricted);
+    expect(getMessages).toHaveBeenCalledWith('s1', expect.objectContaining({ chatId: '1@c.us' }));
+  });
+
+  it('leaves an unrestricted key free to list every chat', async () => {
+    await list(undefined, { allowedChats: null } as ApiKey);
+    expect(getMessages).toHaveBeenCalledWith('s1', expect.objectContaining({ chatId: undefined }));
+  });
+});
+
+/**
+ * The stored list narrows by sender, window and page with options the controller parses itself: a
+ * dropped `from` returns every sender's history to a caller that asked for one.
+ */
+describe('MessageController - stored list options', () => {
+  const getMessages = jest.fn().mockResolvedValue({ messages: [], total: 0 });
+  const controller = new MessageController(
+    { getMessages } as unknown as MessageService,
+    {} as unknown as BulkMessageService,
+    new ChatScopeService(),
+  );
+
+  beforeEach(() => getMessages.mockClear());
+
+  it('passes the sender filter, the page window and the chat to the service', async () => {
+    await controller.getMessages('s1', '111@c.us', '628123@c.us', '25', '50');
+
+    expect(getMessages).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ chatId: '111@c.us', from: '628123@c.us', limit: 25, offset: 50 }),
+    );
+  });
+
+  it('leaves the sender filter, limit and offset unset when none is sent', async () => {
+    await controller.getMessages('s1');
+
+    expect(getMessages).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ chatId: undefined, from: undefined, limit: undefined, offset: undefined }),
+    );
+  });
+});
+
+/**
+ * The live history route reads from WhatsApp on demand, and `includeMedia` can mean dozens of multi-MB
+ * downloads, so what the query turns on and what stops the loop when the client goes away are both
+ * behaviour a caller depends on, and neither shows in the service's own tests.
+ */
+describe('MessageController - live chat history', () => {
+  const getChatHistory = jest.fn().mockResolvedValue([]);
+  const controller = new MessageController(
+    { getChatHistory } as unknown as MessageService,
+    {} as unknown as BulkMessageService,
+    new ChatScopeService(),
+  );
+
+  type ServiceArgs = [
+    sessionId: string,
+    chatId: string,
+    limit: number | undefined,
+    includeMedia: boolean,
+    deep: boolean,
+    signal: AbortSignal,
+  ];
+  const call = async (query: { limit?: string; includeMedia?: string; deep?: string }, res = new EventEmitter()) => {
+    getChatHistory.mockClear();
+    await controller.getChatHistory(
+      's1',
+      '111@c.us',
+      query.limit,
+      query.includeMedia,
+      query.deep,
+      res as unknown as Response,
+    );
+    return getChatHistory.mock.calls[0] as ServiceArgs;
+  };
+
+  it('passes the session and the chat through', async () => {
+    const [sessionId, chatId] = await call({});
+    expect({ sessionId, chatId }).toEqual({ sessionId: 's1', chatId: '111@c.us' });
+  });
+
+  // 'true' and '1' are the two spellings the API spec accepts; any other string leaves the flag off.
+  it.each([
+    ['true', true],
+    ['1', true],
+    ['false', false],
+    ['0', false],
+    ['yes', false],
+    ['TRUE', false],
+    ['', false],
+    [undefined, false],
+  ])('reads includeMedia=%p as %p', async (raw, expected) => {
+    const [, , , includeMedia, deep] = await call({ includeMedia: raw });
+    expect({ includeMedia, deep }).toEqual({ includeMedia: expected, deep: false });
+  });
+
+  it.each([
+    ['true', true],
+    ['1', true],
+    ['false', false],
+    ['0', false],
+    ['yes', false],
+    ['TRUE', false],
+    ['', false],
+    [undefined, false],
+  ])('reads deep=%p as %p', async (raw, expected) => {
+    const [, , , includeMedia, deep] = await call({ deep: raw });
+    expect({ includeMedia, deep }).toEqual({ includeMedia: false, deep: expected });
+  });
+
+  it.each([
+    ['25', 25],
+    ['abc', undefined],
+    ['', undefined],
+    [undefined, undefined],
+  ])('reads limit=%p as %p, leaving a non-number to the service default', async (raw, expected) => {
+    const [, , limit] = await call({ limit: raw });
+    expect(limit).toBe(expected);
+  });
+
+  it('aborts the signal handed to the service when the client disconnects', async () => {
+    const res = new EventEmitter();
+    const [, , , , , signal] = await call({ includeMedia: 'true' }, res);
+
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal.aborted).toBe(false);
+    res.emit('close');
+    expect(signal.aborted).toBe(true);
+  });
+
+  it('hands over a live signal even when there is no response to listen on', async () => {
+    getChatHistory.mockClear();
+    await controller.getChatHistory('s1', '111@c.us');
+
+    const signal = (getChatHistory.mock.calls[0] as ServiceArgs)[5];
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal.aborted).toBe(false);
+  });
+});
+
+/**
  * A caller may pick its own batchId. 'history' shares the two-segment shape of ':chatId/history',
  * and an id with a reserved character must survive the statusUrl handed back on creation.
  */
@@ -134,6 +413,9 @@ describe('MessageController - caller-supplied batch ids', () => {
       providers: [
         { provide: MessageService, useValue: messages },
         { provide: BulkMessageService, useValue: bulk },
+        ChatScopeService,
+        // The send routes carry SendIdempotencyInterceptor; this test sends no Idempotency-Key.
+        { provide: SendIdempotencyService, useValue: {} },
       ],
     }).compile();
     const app = moduleRef.createNestApplication();
@@ -153,10 +435,142 @@ describe('MessageController - caller-supplied batch ids', () => {
     const controller = new MessageController(
       messages as unknown as MessageService,
       bulk as unknown as BulkMessageService,
+      new ChatScopeService(),
     );
 
     const res = await controller.sendBulk('s1', {} as SendBulkMessageDto);
 
     expect(res.statusUrl).toBe('/api/sessions/s1/messages/batch/run%2F1%3Fx');
+  });
+});
+
+// MessageService.getEngine() answers 400 for a session with no live engine; clients generated from
+// the OpenAPI contract need it declared on the read routes too.
+describe('MessageController OpenAPI error responses', () => {
+  it.each(['getChatHistory', 'getReactions', 'getReceipts'])('%s declares 400', method => {
+    const responses = Reflect.getMetadata(
+      'swagger/apiResponse',
+      Object.getOwnPropertyDescriptor(MessageController.prototype, method)!.value as object,
+    ) as Record<string, unknown>;
+    expect(Object.keys(responses)).toContain('400');
+  });
+
+  it('getReceipts delegates to messageService.getMessageReceipts', async () => {
+    const getMessageReceipts = jest.fn().mockResolvedValue({ delivery: [], read: [], played: [] });
+    const ctrl = new MessageController(
+      { getMessageReceipts } as unknown as MessageService,
+      {} as unknown as BulkMessageService,
+      new ChatScopeService(),
+    );
+    const res = await ctrl.getReceipts('s1', 'c1', 'm1');
+    expect(getMessageReceipts).toHaveBeenCalledWith('s1', 'c1', 'm1');
+    expect(res).toEqual({ delivery: [], read: [], played: [] });
+  });
+
+  // An unknown message answers 404 (MessageNotFoundError), which these routes declare on its own, so
+  // their 400 is never "message not found": a client reading it that way would never handle the 404 the
+  // engine actually raises. The 400 is the missing live engine, or a body that fails validation (an unknown
+  // field, or a value of the wrong type), which is why it also says "invalid request", as send-text does.
+  it.each(['react', 'deleteMessage'])('%s keeps "message not found" out of its 400', method => {
+    const responses = Reflect.getMetadata(
+      'swagger/apiResponse',
+      Object.getOwnPropertyDescriptor(MessageController.prototype, method)!.value as object,
+    ) as Record<string, { description: string }>;
+    expect(responses['400'].description).toBe('Session not active or invalid request');
+    expect(responses['400'].description).not.toMatch(/not found/i);
+    expect(Object.keys(responses)).toContain('404');
+  });
+});
+
+describe('MessageController - clickButton send idempotency', () => {
+  it('declares @IdempotentSend() interceptor, Idempotency-Key header, and 422 response metadata', () => {
+    const handler = Object.getOwnPropertyDescriptor(MessageController.prototype, 'clickButton')!.value as object;
+    const interceptors = (Reflect.getMetadata(INTERCEPTORS_METADATA, handler) ?? []) as unknown[];
+    const params = (Reflect.getMetadata('swagger/apiParameters', handler) ?? []) as Array<{
+      name?: string;
+      in?: string;
+    }>;
+    const responses = (Reflect.getMetadata('swagger/apiResponse', handler) ?? {}) as Record<string, unknown>;
+
+    expect(interceptors).toContain(SendIdempotencyInterceptor);
+    expect(params).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header' }));
+    expect(Object.keys(responses)).toContain('422');
+  });
+
+  it('replays identical click-button retries and rejects key reuse with a different body (422)', async () => {
+    const records = new Map<string, { id: string; requestHash: string; status: string; body?: unknown }>();
+    const store: Pick<SendIdempotencyService, 'claim' | 'complete' | 'markFailed' | 'release'> = {
+      claim: jest.fn(({ sessionId, key, requestHash }: { sessionId: string; key: string; requestHash: string }) => {
+        const composite = `${sessionId}:${key}`;
+        const existing = records.get(composite);
+        if (!existing) {
+          const id = `id-${records.size + 1}`;
+          records.set(composite, { id, requestHash, status: 'pending' });
+          return Promise.resolve({ kind: 'claimed' as const, id });
+        }
+        if (existing.requestHash !== requestHash) return Promise.resolve({ kind: 'mismatch' as const });
+        if (existing.status === 'completed') return Promise.resolve({ kind: 'replay' as const, body: existing.body });
+        return Promise.resolve({ kind: 'in_progress' as const });
+      }),
+      complete: jest.fn((id: string, body: unknown) => {
+        for (const rec of records.values()) {
+          if (rec.id === id) {
+            rec.status = 'completed';
+            rec.body = body;
+          }
+        }
+        return Promise.resolve();
+      }),
+      markFailed: jest.fn(() => Promise.resolve()),
+      release: jest.fn((id: string) => {
+        for (const [k, rec] of records.entries()) {
+          if (rec.id === id) records.delete(k);
+        }
+        return Promise.resolve();
+      }),
+    };
+
+    const clickButton = jest.fn().mockResolvedValue({ messageId: 'btn-reply-1', timestamp: 1700000000 });
+    const moduleRef = await Test.createTestingModule({
+      controllers: [MessageController],
+      providers: [
+        { provide: MessageService, useValue: { clickButton } },
+        { provide: BulkMessageService, useValue: {} },
+        ChatScopeService,
+        { provide: SendIdempotencyService, useValue: store },
+      ],
+    }).compile();
+    const app = moduleRef.createNestApplication();
+    await app.init();
+    try {
+      const payload = { chatId: '628123@c.us', messageId: 'prompt-1', buttonId: 'yes' };
+      const first = await request(app.getHttpServer() as Server)
+        .post('/sessions/s1/messages/click-button')
+        .set('Idempotency-Key', 'click-key-1')
+        .send(payload)
+        .expect(201);
+      expect(first.body).toEqual({ messageId: 'btn-reply-1', timestamp: 1700000000 });
+      expect(first.headers['idempotent-replayed']).toBeUndefined();
+      expect(clickButton).toHaveBeenCalledTimes(1);
+
+      const replay = await request(app.getHttpServer() as Server)
+        .post('/sessions/s1/messages/click-button')
+        .set('Idempotency-Key', 'click-key-1')
+        .send(payload)
+        .expect(201);
+      expect(replay.body).toEqual({ messageId: 'btn-reply-1', timestamp: 1700000000 });
+      expect(replay.headers['idempotent-replayed']).toBe('true');
+      expect(clickButton).toHaveBeenCalledTimes(1);
+
+      const conflict = await request(app.getHttpServer() as Server)
+        .post('/sessions/s1/messages/click-button')
+        .set('Idempotency-Key', 'click-key-1')
+        .send({ ...payload, buttonId: 'no' })
+        .expect(422);
+      expect((conflict.body as { code?: string }).code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expect(clickButton).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
   });
 });

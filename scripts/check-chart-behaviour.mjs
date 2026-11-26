@@ -21,6 +21,7 @@
  * Run locally: `npm run check:chart`. Runs in CI (Helm chart and workflows job). Needs Docker.
  */
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 // Pinned in step with the `helm lint` / `helm template` steps of .github/workflows/ci.yml. A version
@@ -35,8 +36,8 @@ const render = (...setArgs) =>
   });
 
 /** Render with `valuesYaml` as a values file (`-f -`), which parses numbers unlike `--set`. */
-const renderValues = valuesYaml =>
-  execFileSync('docker', ['run', '-i', '--rm', '-v', `${CHARTS}:/charts:ro`, HELM_IMAGE, 'template', 'ci', '/charts/openwa', '-f', '-'], {
+const renderValues = (valuesYaml, release = 'ci') =>
+  execFileSync('docker', ['run', '-i', '--rm', '-v', `${CHARTS}:/charts:ro`, HELM_IMAGE, 'template', release, '/charts/openwa', '-f', '-'], {
     encoding: 'utf8',
     input: valuesYaml,
     maxBuffer: 1 << 24,
@@ -132,9 +133,10 @@ const check = (id, ok, detail) => results.push({ id, ok, detail });
   );
 }
 
-// Boot is long and varies with the number of sessions to restore. That belongs to a startupProbe: it
-// suspends the liveness probe until it succeeds, so the boot window and the running-health window can
-// be set independently. Without one, the liveness budget alone decides how long boot may take.
+// Boot is long (migrations, the database connect retry, plugin load, backfills). That belongs to a
+// startupProbe: it suspends the liveness probe until it succeeds, so the boot window and the
+// running-health window can be set independently. Without one, the liveness budget alone
+// decides how long boot may take.
 {
   const sts = byKind(render(), 'StatefulSet')[0] ?? '';
   const startup = mapAt(sts, ['startupProbe']);
@@ -147,6 +149,64 @@ const check = (id, ok, detail) => results.push({ id, ok, detail });
     !startup
       ? `${nameOf(sts) ?? 'StatefulSet'}: no startupProbe, so boot must finish inside the ${livenessBudget}s liveness budget or the kubelet restarts the pod mid-boot`
       : `startupProbe allows ${startupBudget}s, liveness allows ${livenessBudget}s`,
+  );
+}
+
+// A probe that times out counts as a failure. The kubelet default is 1s, which /ready misses by
+// design (it bounds each database probe at READINESS_PROBE_TIMEOUT_MS so it can answer its own 503)
+// and which a CPU-throttled pod can miss even on the static /live route. The constant is read from
+// the controller so the two cannot drift; a rename fails here rather than skipping the check.
+{
+  const source = readFileSync(new URL('../src/modules/health/health.controller.ts', import.meta.url), 'utf8');
+  const match = /READINESS_PROBE_TIMEOUT_MS\s*=\s*([\d_]+)/.exec(source);
+  const handlerMs = match ? Number(match[1].replace(/_/g, '')) : NaN;
+  const sts = byKind(render(), 'StatefulSet')[0] ?? '';
+  const timeout = name => Number(mapAt(sts, [name])?.timeoutSeconds ?? 1);
+  const readiness = timeout('readinessProbe');
+  const short = ['livenessProbe', 'startupProbe'].filter(name => timeout(name) < 2);
+  check(
+    'probe-timeouts-cover-handlers',
+    Number.isFinite(handlerMs) && readiness * 1000 > handlerMs && short.length === 0,
+    !Number.isFinite(handlerMs)
+      ? 'READINESS_PROBE_TIMEOUT_MS not found in src/modules/health/health.controller.ts'
+      : readiness * 1000 <= handlerMs
+        ? `readinessProbe times out at ${readiness}s, not above the ${handlerMs}ms the handler may take`
+        : short.length
+          ? `${short.join(' and ')} time out below 2s`
+          : `readiness ${readiness}s exceeds the ${handlerMs}ms handler bound; liveness and startup allow ${timeout('livenessProbe')}s and ${timeout('startupProbe')}s`,
+  );
+}
+
+// The image also starts as a non-root uid, which is the only way to meet Pod Security "restricted".
+// That needs a pod-level securityContext (fsGroup is what makes a fresh volume writable by the uid)
+// and a way to drop the capability list the root entrypoint needs, while the default stays as it is.
+// The profile rendered is the one values.yaml documents, so the comment cannot drift from what works.
+{
+  const podContext = out => {
+    const sts = byKind(out, 'StatefulSet')[0] ?? '';
+    return /^ {6}securityContext:\n((?: {8}.*\n)+)/m.exec(sts)?.[1] ?? '';
+  };
+  const addsCaps = out => /^ {14}add:/m.test(byKind(out, 'StatefulSet')[0] ?? '');
+  const byDefault = render();
+  const values = readFileSync(`${CHARTS}/openwa/values.yaml`, 'utf8');
+  const profile = /^# {3}podSecurityContext:\n(?:# {3}.*\n)+/m.exec(values)?.[0] ?? '';
+  const nonRoot = renderValues(profile.replace(/^# {3}/gm, ''));
+  const pod = podContext(nonRoot);
+  const problems = [
+    podContext(byDefault) && 'the default render sets a pod securityContext',
+    !addsCaps(byDefault) && 'the default render lost the capabilities the root entrypoint needs',
+    !/^ {14}- KILL$/m.test(byKind(byDefault, 'StatefulSet')[0] ?? '') &&
+      'the root init cannot forward shutdown signals after the privilege drop',
+    !/runAsNonRoot: true/.test(pod) && 'podSecurityContext.runAsNonRoot does not reach the pod spec',
+    !/fsGroup: 997/.test(pod) && 'podSecurityContext.fsGroup does not reach the pod spec',
+    // Without it the kubelet re-owns every file on the volume on every mount before the pod starts.
+    !/fsGroupChangePolicy: OnRootMismatch/.test(pod) && 'podSecurityContext.fsGroupChangePolicy is not OnRootMismatch',
+    addsCaps(nonRoot) && 'containerSecurityContext.capabilities.add: null still renders an add list',
+  ].filter(Boolean);
+  check(
+    'non-root-profile-renders',
+    problems.length === 0,
+    problems.length ? problems.join('; ') : 'the default is unchanged, and podSecurityContext plus add: null render a non-root pod',
   );
 }
 
@@ -171,6 +231,30 @@ const check = (id, ok, detail) => results.push({ id, ok, detail });
     Object.keys(selector).length === 0
       ? `${nameOf(monitor) ?? 'ServiceMonitor'}: empty selector — it would match every Service in the namespace`
       : `${matched.length} Service(s) match the selector on port '${port}': ${matched.join(', ') || '(none)'}`,
+  );
+}
+
+// The ServiceMonitor's bearer token must name a key its Secret holds, or the Prometheus Operator cannot read the
+// token and no metrics arrive. The chart's own Secret stores each secretEnv entry under its variable name, which
+// the default key `token` is not, so the setup values.yaml documents is rendered and its key looked up there.
+{
+  const values = readFileSync(`${CHARTS}/openwa/values.yaml`, 'utf8');
+  const setup = /^# {3}serviceMonitor:\n(?:# {3}.*\n)+/m.exec(values)?.[0] ?? '';
+  const documented = setup.replace(/^# {3}/gm, '');
+  const out = renderValues(`${documented}secretEnv:\n  METRICS_TOKEN: a-long-random-token\n`, 'openwa');
+  const ref = mapAt(byKind(out, 'ServiceMonitor')[0] ?? '', ['bearerTokenSecret']) ?? {};
+  const secret = byKind(out, 'Secret').find(doc => nameOf(doc) === ref.name);
+  const keys = mapAt(secret ?? '', ['stringData']) ?? {};
+  check(
+    'servicemonitor-token-key-exists',
+    Boolean(setup) && Boolean(secret) && ref.key in keys,
+    !setup
+      ? 'values.yaml documents no serviceMonitor setup to scrape with'
+      : !secret
+        ? `the documented bearerTokenSecret names ${ref.name ?? 'no Secret'}, which the chart does not render`
+        : ref.key in keys
+          ? `the documented setup reads the token from ${ref.name}, key ${ref.key}`
+          : `the documented key ${ref.key} is not in Secret ${ref.name}, which holds ${Object.keys(keys).join(', ')}`,
   );
 }
 
@@ -199,6 +283,134 @@ const check = (id, ok, detail) => results.push({ id, ok, detail });
     wrong.length
       ? `values-file entries rendered differently from how they were written: ${wrong.map(k => `${k}=${JSON.stringify(got[k])}`).join(', ')}`
       : 'unquoted numbers in a values file reach the ConfigMap and Secret as written',
+  );
+}
+
+// The kubelet injects Docker-link variables for every Service in the namespace unless the pod opts
+// out, so a Service named `redis` or `database` sets REDIS_PORT or DATABASE_PORT to tcp://<ip>:<port>
+// and boot validation refuses it. The app reads no service-link variable.
+{
+  const sts = byKind(render(), 'StatefulSet')[0] ?? '';
+  const links = /^\s*enableServiceLinks:\s*(\S+)/m.exec(sts)?.[1];
+  check(
+    'no-service-link-env',
+    links === 'false',
+    links === 'false'
+      ? 'enableServiceLinks: false, so no Service in the namespace can set REDIS_PORT or DATABASE_PORT'
+      : `${nameOf(sts) ?? 'StatefulSet'}: enableServiceLinks is ${links ?? 'unset (defaults to true)'}, so a Service named redis or database injects REDIS_PORT or DATABASE_PORT`,
+  );
+}
+
+// With NODE_ENV=production the app sends upgrade-insecure-requests, so a dashboard opened over a
+// TLS-less ingress fetches its scripts over https and renders blank. NOTES must warn on exactly that
+// combination: ingress.tls or an explicit CSP_UPGRADE_INSECURE_REQUESTS=false silences it. `helm
+// template` does not render NOTES, so this one goes through a client-side dry-run install.
+{
+  const notes = (...setArgs) =>
+    execFileSync('docker', ['run', '--rm', '-v', `${CHARTS}:/charts:ro`, HELM_IMAGE, 'install', 'ci', '/charts/openwa', '--dry-run=client', ...setArgs], {
+      encoding: 'utf8',
+      maxBuffer: 1 << 24,
+    }).split('\nNOTES:\n')[1] ?? '';
+  const warns = out => out.includes('this ingress has no TLS');
+  const tls = ['--set', 'ingress.tls[0].secretName=openwa-tls', '--set', 'ingress.tls[0].hosts[0]=openwa.example.com'];
+  const cases = [
+    ['ingress without TLS', true, ['--set', 'ingress.enabled=true']],
+    ['CSP upgrade off', false, ['--set', 'ingress.enabled=true', '--set-string', 'env.CSP_UPGRADE_INSECURE_REQUESTS=false']],
+    // `--set` parses this one as a YAML boolean rather than a string.
+    ['CSP upgrade off as a boolean', false, ['--set', 'ingress.enabled=true', '--set', 'env.CSP_UPGRADE_INSECURE_REQUESTS=false']],
+    ['ingress with TLS', false, ['--set', 'ingress.enabled=true', ...tls]],
+    // A null drops the key from the ConfigMap, so the image's NODE_ENV=production applies.
+    ['NODE_ENV removed', true, ['--set', 'ingress.enabled=true', '--set', 'env.NODE_ENV=null']],
+    // An empty value reaches the container and overrides the image default.
+    ['NODE_ENV empty', false, ['--set', 'ingress.enabled=true', '--set-string', 'env.NODE_ENV=']],
+    ['no ingress', false, []],
+  ];
+  const wrong = cases.filter(([, want, args]) => warns(notes(...args)) !== want).map(([name, want]) => `${name} (expected ${want ? 'a' : 'no'} warning)`);
+  check(
+    'notes-warn-on-tls-less-ingress',
+    wrong.length === 0,
+    wrong.length ? `NOTES got the plain-http ingress warning wrong for: ${wrong.join(', ')}` : 'NOTES warns only when the ingress has no TLS and the CSP upgrade is on',
+  );
+}
+
+// `helm upgrade --reuse-values` renders the new templates with the PREVIOUS release's values, which hold
+// none of the keys a newer chart added. A template that reads one without a default fails the upgrade
+// with a nil pointer, and so does a chart that stops rendering when a block is removed.
+{
+  let detail;
+  let ok = false;
+  try {
+    const sts = byKind(render('--set', 'startupProbe=null', '--set', 'secretChecksumAnnotation=null'), 'StatefulSet')[0] ?? '';
+    const probe = mapAt(sts, ['startupProbe']);
+    const annotations = mapAt(sts, ['template', 'metadata', 'annotations']) ?? {};
+    ok =
+      probe?.periodSeconds === '5' &&
+      probe?.failureThreshold === '60' &&
+      Boolean(annotations['checksum/secret']);
+    detail = ok
+      ? 'values without startupProbe or secretChecksumAnnotation render with the 5 s / 60 probe defaults and keep checksum/secret'
+      : `values without new keys rendered periodSeconds ${probe?.periodSeconds}, failureThreshold ${probe?.failureThreshold}, checksum/secret=${annotations['checksum/secret'] ?? '(absent)'}`;
+  } catch (error) {
+    detail = `the chart does not render with values that predate new keys: ${String(error.stderr ?? error.message).split('\n')[0]}`;
+  }
+  check('renders-with-previous-release-values', ok, detail);
+}
+
+// Operators can opt out of publishing the sha256 of the rendered Secret in pod annotations
+// (secretChecksumAnnotation: false), and setting existingSecret omits the empty-template hash as well.
+{
+  const annotationsOf = (...args) =>
+    mapAt(byKind(render(...args), 'StatefulSet')[0] ?? '', ['template', 'metadata', 'annotations']) ?? {};
+  const def = annotationsOf();
+  const optOut = annotationsOf('--set', 'secretChecksumAnnotation=false');
+  const ext = annotationsOf('--set', 'existingSecret=ext');
+  const optOutStable =
+    podTemplate(render('--set', 'secretChecksumAnnotation=false', '--set', 'secretEnv.API_KEY=aaa')) ===
+    podTemplate(render('--set', 'secretChecksumAnnotation=false', '--set', 'secretEnv.API_KEY=bbb'));
+  const problems = [
+    !def['checksum/secret'] && 'default render omitted checksum/secret',
+    'checksum/secret' in optOut && 'secretChecksumAnnotation=false still rendered checksum/secret',
+    !optOut['checksum/config'] && 'secretChecksumAnnotation=false dropped checksum/config',
+    !optOutStable && 'secretChecksumAnnotation=false still perturbed pod template on secretEnv change',
+    'checksum/secret' in ext && 'existingSecret=ext still rendered checksum/secret',
+    !ext['checksum/config'] && 'existingSecret=ext dropped checksum/config',
+  ].filter(Boolean);
+  check(
+    'secret-checksum-annotation-toggle',
+    problems.length === 0,
+    problems.length
+      ? problems.join('; ')
+      : 'default renders checksum/secret; secretChecksumAnnotation=false and existingSecret omit it while keeping checksum/config',
+  );
+}
+
+// Replicating above 1 while main.sqlite is pod-local must fail both schema validation and template rendering.
+for (const [label, args] of [
+  ['replicaCount=2', ['--set', 'replicaCount=2']],
+  ['replicaCount=2 template fail guard', ['--skip-schema-validation', '--set', 'replicaCount=2']],
+  ['env.PORT=3000', ['--set-string', 'env.PORT=3000']],
+  ['secretEnv.PORT=3000', ['--set-string', 'secretEnv.PORT=3000']],
+]) {
+  let failedCleanly = false;
+  let detail = '';
+  try {
+    render(...args);
+    detail = `${label} rendered without failing`;
+  } catch (error) {
+    failedCleanly = true;
+    detail = String(error.stderr ?? error.message).split('\n')[0];
+  }
+  check(`rejects-${label.replaceAll(/[= ]/g, '-').toLowerCase()}`, failedCleanly, detail);
+}
+
+// Bounded /tmp emptyDir sizeLimit must be present on the StatefulSet volume.
+{
+  const sts = byKind(render(), 'StatefulSet')[0] ?? '';
+  const hasTmpLimit = /name:\s*tmp[\s\S]*?emptyDir:[\s\S]*?sizeLimit:\s*\S+/.test(sts);
+  check(
+    'tmp-emptydir-sizelimit',
+    hasTmpLimit,
+    hasTmpLimit ? '/tmp emptyDir has bounded sizeLimit' : 'StatefulSet /tmp emptyDir is missing sizeLimit',
   );
 }
 

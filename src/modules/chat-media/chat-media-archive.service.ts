@@ -1,12 +1,51 @@
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
-import { In, IsNull, LessThan, Not, Repository } from 'typeorm';
-import { randomUUID } from 'crypto';
+import { In, IsNull, Not, Repository } from 'typeorm';
+import { createHash, randomUUID } from 'crypto';
 import { Message } from '../message/entities/message.entity';
+import { updateMessageMetadata } from '../message/message-metadata';
 import { StorageService } from '../../common/storage/storage.service';
 import { sweepOrphanedFiles } from '../../common/storage/orphan-sweep';
+import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
+import { startGuardedInterval } from '../../common/utils/guarded-interval';
+import { extFromMimetype } from '../../common/media/mime-ext';
 import { createLogger } from '../../common/services/logger.service';
+import { SHUTDOWN_MAINTENANCE_WAIT_MS } from '../../common/services/shutdown-budget';
+
+const ARCHIVE_CONCURRENCY = 4;
+const MAX_SQLITE_INLINE_CAS_CHARS = 65_536;
+const SQLITE_DATA_SLICE_LEN = 128;
+const ARCHIVE_CAS_MAX_ATTEMPTS = 3;
+
+function countCodePoints(str: string): number {
+  let count = 0;
+  for (let i = 0; i < str.length;) {
+    const point = str.codePointAt(i);
+    i += point !== undefined && point > 0xffff ? 2 : 1;
+    count++;
+  }
+  return count;
+}
+
+function sliceCodePoints(str: string, startCp: number, maxCp: number): string {
+  let cp = 0;
+  let i = 0;
+  while (i < str.length && cp < startCp) {
+    const point = str.codePointAt(i);
+    i += point !== undefined && point > 0xffff ? 2 : 1;
+    cp++;
+  }
+  const startIdx = i;
+  let taken = 0;
+  while (i < str.length && taken < maxCp) {
+    const point = str.codePointAt(i);
+    i += point !== undefined && point > 0xffff ? 2 : 1;
+    taken++;
+  }
+  return str.slice(startIdx, i);
+}
 
 /** Storage key prefix owned by the chat-media archive; the media bucket is shared with statuses. */
 export const CHAT_MEDIA_PREFIX = 'chat-media/';
@@ -28,18 +67,12 @@ const PURGE_MAX_BATCHES_PER_RUN = 200;
 /** Archive keys reconciled per orphan-sweep query — bounds peak memory independently of store size. */
 const SWEEP_CHUNK_SIZE = 500;
 
-/** Subtypes whose registered mimetype name differs from the conventional file extension. */
-const MIME_SUBTYPE_EXT_OVERRIDES: Record<string, string> = { jpeg: 'jpg', quicktime: 'mov' };
-
-/** File extension to store a blob under, derived from its mimetype; 'bin' when unrecognized. */
-function extFromMimetype(mimetype: string): string {
-  const subtype = mimetype.split('/')[1]?.split(';')[0]?.trim().toLowerCase();
-  if (!subtype || !/^[a-z0-9]+$/.test(subtype)) return 'bin';
-  return MIME_SUBTYPE_EXT_OVERRIDES[subtype] ?? subtype;
-}
-
 /** `metadata.media.data` holding a remote URL (a URL-based send) rather than base64 bytes. */
 const MEDIA_URL_POINTER = /^https?:\/\//i;
+/** Largest stored metadata the purge checks for an archived marker in bulk; a larger one is checked on its own. */
+const ARCHIVED_MARKER_MAX_METADATA_BYTES = 64 * 1024;
+/** Upper bound on waiting for in-flight maintenance passes during shutdown. */
+const MAINTENANCE_SHUTDOWN_WAIT_MS = SHUTDOWN_MAINTENANCE_WAIT_MS;
 
 /** The inline media shape carried on a persisted row's `metadata.media`. */
 interface InlineMedia {
@@ -53,9 +86,12 @@ interface InlineMedia {
  * Archives chat-message media to the file store so it stays retrievable after delivery, independent
  * of the inline base64 copy the message row already carries.
  *
- * Opt-in (`CHAT_MEDIA_ARCHIVE_ENABLED`, default off) because it doubles storage for media under the
- * cap: the inline copy is deliberately left in place, since the dashboard renders from it and
- * stripping it would break the response contract.
+ * Opt-in (`CHAT_MEDIA_ARCHIVE_ENABLED`, default off) because, by default, it doubles storage for
+ * media under the cap: the inline copy is left in place, since the dashboard renders from it.
+ * `MESSAGE_INLINE_MEDIA=archive` changes that: once a file is stored, read back intact and the row
+ * points at it, the row's inline copy is replaced with the omitted marker (`omitted: true`,
+ * `archived: true`), so the bytes are kept once and served by the media route. Any failure along
+ * the way leaves the inline copy, so the mode can lose a saving but never the media.
  *
  * Two recurring sweeps run regardless of that flag, which gates the writer rather than the store: a
  * retention purge (when `CHAT_MEDIA_ARCHIVE_TTL_DAYS` is non-zero) that clears files past their TTL
@@ -67,10 +103,18 @@ interface InlineMedia {
 @Injectable()
 export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger('ChatMediaArchiveService');
-  private purgeTimer?: ReturnType<typeof setInterval>;
-  private orphanSweepTimer?: ReturnType<typeof setInterval>;
+  /** Stops the retention purge and the orphan sweep; set while the service is running. */
+  private stopMaintenance: Array<() => void> = [];
   /** First sweep sighting (epoch ms) of each unreferenced archive file, for the grace window. */
   private readonly orphanFirstSeenAt = new Map<string, number>();
+  /** Last row id the retention purge walked past; the next run resumes after it. */
+  private purgeCursor?: string;
+  /** Set on module destroy: the schedule stops, and a purge already running stops at its next check. */
+  private stopping = false;
+  /** Active purge, orphan sweep, and archive runs, awaited (bounded) by onModuleDestroy. */
+  private readonly inFlightMaintenance = new Set<Promise<unknown>>();
+  /** Bounds simultaneous base64 decodes, uploads, and readback checks. */
+  private readonly archiveLimiter = new ConcurrencyLimiter(ARCHIVE_CONCURRENCY);
 
   constructor(
     @InjectRepository(Message, 'data')
@@ -83,33 +127,68 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
     return this.configService.get<boolean>('chatMedia.archiveEnabled', false);
   }
 
-  onModuleInit(): void {
-    const runPurge = (): void => {
-      this.purgeExpired(Date.now()).catch(err =>
-        this.logger.error('Chat media purge failed', err instanceof Error ? err.stack : String(err)),
-      );
-    };
-    runPurge(); // sweep once at startup
-    this.purgeTimer = setInterval(runPurge, PURGE_INTERVAL_MS);
-    this.purgeTimer.unref?.();
+  /** MESSAGE_INLINE_MEDIA=archive: an archived file replaces the row's inline copy. */
+  get replacesInline(): boolean {
+    return this.configService.get<'inline' | 'archive'>('chatMedia.inlineMode', 'inline') === 'archive';
+  }
 
-    const runOrphanSweep = (): void => {
-      this.sweepOrphanedMedia(Date.now()).catch(err =>
-        this.logger.error('Chat media orphan sweep failed', err instanceof Error ? err.stack : String(err)),
-      );
-    };
-    runOrphanSweep(); // the first pass only records first-seen; nothing is deleted before the grace window
+  onModuleInit(): void {
+    const failed = (what: string) => (err: unknown) =>
+      this.logger.error(`${what} failed`, err instanceof Error ? err.stack : String(err));
     const sweepIntervalMs = this.configService.get<number>(
       'chatMedia.orphanSweepIntervalMs',
       DEFAULT_ORPHAN_SWEEP_INTERVAL_MS,
     );
-    this.orphanSweepTimer = setInterval(runOrphanSweep, sweepIntervalMs);
-    this.orphanSweepTimer.unref?.();
+    this.stopMaintenance = [
+      // Once at startup, then on a timer; a pass that outlasts its interval is not stacked on.
+      startGuardedInterval(() => this.purgeExpired(Date.now()), PURGE_INTERVAL_MS, failed('Chat media purge')),
+      // The first pass only records first-seen; nothing is deleted before the grace window.
+      startGuardedInterval(
+        () => this.sweepOrphanedMedia(Date.now()),
+        sweepIntervalMs,
+        failed('Chat media orphan sweep'),
+      ),
+    ];
   }
 
-  onModuleDestroy(): void {
-    if (this.purgeTimer) clearInterval(this.purgeTimer);
-    if (this.orphanSweepTimer) clearInterval(this.orphanSweepTimer);
+  async onModuleDestroy(): Promise<void> {
+    this.stopping = true;
+    this.archiveLimiter.close();
+    for (const stop of this.stopMaintenance) stop();
+    this.stopMaintenance = [];
+    if (this.inFlightMaintenance.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all([...this.inFlightMaintenance]),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, MAINTENANCE_SHUTDOWN_WAIT_MS);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private trackMaintenance<T>(promise: Promise<T>): Promise<T> {
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.inFlightMaintenance.add(settled);
+    void settled.finally(() => this.inFlightMaintenance.delete(settled));
+    return promise;
+  }
+
+  /** The data source has already closed; no further repository queries or updates may run. */
+  private get dbClosed(): boolean {
+    return this.repository.manager?.connection?.isInitialized === false;
+  }
+
+  /** The gateway is stopping or the data source has closed: a purge in flight keeps its remaining rows. */
+  private get closed(): boolean {
+    return this.stopping || this.dbClosed;
   }
 
   /**
@@ -124,7 +203,7 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
    * surface on the receive path. Returns the storage key when a file was written.
    */
   async archive(row: Pick<Message, 'id' | 'sessionId' | 'metadata' | 'mediaPath'>): Promise<string | null> {
-    if (!this.enabled) return null;
+    if (!this.enabled || this.closed) return null;
     // Outbound rows have two possible writers (the REST/bulk persist and the engine echo), so the
     // same row can reach here twice. A second write would leave the first file referenced by
     // nothing but still inside the grace window — work and storage for no gain.
@@ -139,16 +218,38 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
     if (MEDIA_URL_POINTER.test(media.data)) return null;
 
     const maxBytes = this.configService.get<number>('chatMedia.maxBytes', DEFAULT_ARCHIVE_MAX_BYTES);
-    const sizeBytes = media.sizeBytes ?? Buffer.byteLength(media.data, 'base64');
+    // Measure decoded bytes; a plugin or imported row may supply an incorrect sizeBytes.
+    const sizeBytes = Buffer.byteLength(media.data, 'base64');
     if (sizeBytes > maxBytes) return null;
+
+    const admittedMedia = { ...media, data: media.data, mimetype: media.mimetype };
+    return this.trackMaintenance(
+      (async () => {
+        try {
+          return await this.archiveLimiter.run(() => this.archiveAdmitted(row, admittedMedia));
+        } catch (error) {
+          if (error instanceof Error && error.message === 'ConcurrencyLimiter closed') return null;
+          throw error;
+        }
+      })(),
+    );
+  }
+
+  private async archiveAdmitted(
+    row: Pick<Message, 'id' | 'sessionId' | 'metadata' | 'mediaPath'>,
+    media: InlineMedia & { data: string; mimetype: string },
+  ): Promise<string | null> {
+    if (this.closed) return null;
 
     // A random key rather than the WhatsApp message id: message ids are engine-controlled strings
     // that can carry '/' (base64 id segments), which would silently nest the object and leak the
     // id into S3 keys. The row is read on the way out anyway, so nothing is gained by a derivable
     // key. Mirrors the status store.
     const key = `${CHAT_MEDIA_PREFIX}${row.sessionId}/${randomUUID()}.${extFromMimetype(media.mimetype)}`;
+    const bytes = Buffer.from(media.data, 'base64');
+    const expectedHash = createHash('sha256').update(bytes).digest();
     try {
-      await this.storageService.putFile(key, Buffer.from(media.data, 'base64'));
+      await this.storageService.putFile(key, bytes);
     } catch (error) {
       this.logger.error(
         `Failed to archive chat media for session ${row.sessionId}, message ${row.id}`,
@@ -158,16 +259,160 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
-      await this.repository.update({ id: row.id }, { mediaPath: key, mediaMimetype: media.mimetype });
+      if (this.replacesInline) {
+        await this.verifyStoredReadback(key, bytes.length, expectedHash);
+        const isPostgres = this.repository.manager?.connection?.options?.type === 'postgres';
+        for (let attempt = 0; attempt < ARCHIVE_CAS_MAX_ATTEMPTS; attempt++) {
+          if (this.closed) {
+            await this.storageService.deleteFile(key).catch(() => undefined);
+            return null;
+          }
+          const current = await this.repository.findOne({
+            where: { id: row.id, mediaPath: IsNull(), type: Not('revoked') },
+            select: { id: true, metadata: true, waMessageId: true },
+          });
+          const metadata = current?.metadata;
+          const currentMedia = (metadata as { media?: InlineMedia } | null | undefined)?.media;
+          // The media route needs a WhatsApp id. An id-less send must keep its inline bytes.
+          if (!current?.waMessageId || !currentMedia?.data || currentMedia.data !== media.data) {
+            await this.storageService.deleteFile(key).catch(() => undefined);
+            return null;
+          }
+          const { data: _data, ...rest } = currentMedia;
+          void _data;
+          // Publish the verified pointer using compact metadata fingerprints in WHERE (never binding up to
+          // 33 MiB of raw base64 in SQL) so concurrent reactions, edits, or revokes win instead of being overwritten.
+          const qb = this.repository
+            .createQueryBuilder()
+            .update()
+            .set({
+              mediaPath: key,
+              mediaMimetype: media.mimetype,
+              metadata: {
+                ...metadata,
+                media: { ...rest, omitted: true, sizeBytes: bytes.length, archived: true },
+              },
+            })
+            .where({ id: row.id, type: Not('revoked'), mediaPath: IsNull() });
+
+          if (isPostgres) {
+            const nonMediaObj = { ...(metadata as Record<string, unknown>) };
+            delete nonMediaObj.media;
+            const mediaMetaObj = { ...(currentMedia as Record<string, unknown>) };
+            delete mediaMetaObj.data;
+            const dataMd5 = createHash('md5').update(currentMedia.data).digest('hex');
+            qb.andWhere(`("metadata"::jsonb - 'media') = CAST(:nonMedia AS jsonb)`, {
+              nonMedia: JSON.stringify(nonMediaObj),
+            })
+              .andWhere(`(("metadata"::jsonb -> 'media') - 'data') = CAST(:mediaMeta AS jsonb)`, {
+                mediaMeta: JSON.stringify(mediaMetaObj),
+              })
+              .andWhere(`md5("metadata"::jsonb -> 'media' ->> 'data') = :dataMd5`, { dataMd5 });
+          } else {
+            const rawSnapshot = JSON.stringify(metadata);
+            const dataLiteral = JSON.stringify(currentMedia.data);
+            const firstIdx = rawSnapshot.indexOf(dataLiteral);
+            const isUniqueData = firstIdx !== -1 && rawSnapshot.indexOf(dataLiteral, firstIdx + 1) === -1;
+            const prefix = isUniqueData ? rawSnapshot.slice(0, firstIdx) : '';
+            const suffix = isUniqueData ? rawSnapshot.slice(firstIdx + dataLiteral.length) : '';
+            if (
+              rawSnapshot.length <= MAX_SQLITE_INLINE_CAS_CHARS ||
+              !isUniqueData ||
+              prefix.length + suffix.length > MAX_SQLITE_INLINE_CAS_CHARS
+            ) {
+              qb.andWhere('"metadata" = :rawSnapshot', { rawSnapshot });
+            } else {
+              const byteLen = Buffer.byteLength(rawSnapshot, 'utf8');
+              const cpLen = countCodePoints(rawSnapshot);
+              const prefixCpLen = countCodePoints(prefix);
+              const dataLiteralCpLen = countCodePoints(dataLiteral);
+              const suffixStartCp = prefixCpLen + dataLiteralCpLen + 1;
+              const sliceLen = Math.min(SQLITE_DATA_SLICE_LEN, dataLiteralCpLen);
+              const midOffset = Math.floor(Math.max(0, dataLiteralCpLen - sliceLen) / 2);
+              const tailOffset = Math.max(0, dataLiteralCpLen - sliceLen);
+              qb.andWhere(
+                'OCTET_LENGTH("metadata") = :byteLen AND LENGTH("metadata") = :cpLen ' +
+                  'AND SUBSTR("metadata", 1, :prefixCpLen) = :prefix ' +
+                  'AND SUBSTR("metadata", :suffixStartCp) = :suffix ' +
+                  'AND SUBSTR("metadata", :dataStartCp, :sliceLen) = :dataStartSlice ' +
+                  'AND SUBSTR("metadata", :dataMidCp, :sliceLen) = :dataMidSlice ' +
+                  'AND SUBSTR("metadata", :dataTailCp, :sliceLen) = :dataTailSlice',
+                {
+                  byteLen,
+                  cpLen,
+                  prefixCpLen,
+                  prefix,
+                  suffixStartCp,
+                  suffix,
+                  dataStartCp: prefixCpLen + 1,
+                  dataMidCp: prefixCpLen + 1 + midOffset,
+                  dataTailCp: prefixCpLen + 1 + tailOffset,
+                  sliceLen,
+                  dataStartSlice: sliceCodePoints(dataLiteral, 0, sliceLen),
+                  dataMidSlice: sliceCodePoints(dataLiteral, midOffset, sliceLen),
+                  dataTailSlice: sliceCodePoints(dataLiteral, tailOffset, sliceLen),
+                },
+              );
+            }
+          }
+          const result = await qb.execute();
+          if (result.affected !== 0) {
+            return key;
+          }
+        }
+        await this.storageService.deleteFile(key).catch(() => undefined);
+        return null;
+      }
+      // Conditional on the row not being revoked: a revoke that landed while the file was written
+      // cleared the row, and pointing it at the file would bring the deleted media back. And on no
+      // pointer yet: the other writer may have passed the snapshot guard above while this file was
+      // being written, and the first pointer wins so the losing file is deleted, not stranded.
+      const result = await this.repository.update(
+        { id: row.id, type: Not('revoked'), mediaPath: IsNull() },
+        { mediaPath: key, mediaMimetype: media.mimetype },
+      );
+      if (result.affected === 0) {
+        await this.storageService.deleteFile(key).catch(() => undefined); // else the orphan sweep reaps it
+        return null;
+      }
     } catch (error) {
       // The file exists but no row references it — an orphan the sweep reaps after its grace
       // window. The row itself stays consistent (mediaPath still null), so nothing else to undo.
-      this.logger.warn(`Chat media ${key} written but the row update failed; leaving it for the orphan sweep`, {
-        error: String(error),
-      });
+      this.logger.warn(
+        `Chat media ${key} written but not published; keeping inline media and leaving the file for the orphan sweep`,
+        {
+          error: String(error),
+        },
+      );
       return null;
     }
     return key;
+  }
+
+  private async verifyStoredReadback(key: string, expectedLength: number, expectedHash: Buffer): Promise<void> {
+    if (typeof this.storageService.openFile === 'function') {
+      const source = await this.storageService.openFile(key);
+      const hash = createHash('sha256');
+      let actualLength = 0;
+      try {
+        for await (const chunk of source.stream) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+          actualLength += buf.length;
+          hash.update(buf);
+        }
+      } finally {
+        source.stream.destroy();
+      }
+      if (actualLength !== expectedLength || !hash.digest().equals(expectedHash)) {
+        throw new Error('Archived media did not read back intact');
+      }
+      return;
+    }
+    const stored = await this.storageService.getFile(key);
+    const actualHash = createHash('sha256').update(stored).digest();
+    if (stored.length !== expectedLength || !actualHash.equals(expectedHash)) {
+      throw new Error('Archived media did not read back intact');
+    }
   }
 
   /**
@@ -183,7 +428,8 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
     // engine-neutral form depending on which writer won the persist race. The caller owns the
     // dialect resolution (it holds the lid table), so this only has to match any of them.
     const row = await this.repository.findOne({ where: { sessionId, chatId: In(chatIds), waMessageId } });
-    if (!row?.mediaPath || !row.mediaMimetype) return null;
+    // A revoked row serves nothing, whatever pointer it still holds.
+    if (!row?.mediaPath || !row.mediaMimetype || row.type === 'revoked') return null;
     return { path: row.mediaPath, mimetype: row.mediaMimetype };
   }
 
@@ -197,30 +443,56 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
    * StorageService), so an already-gone file never wedges its row. Returns the count cleared.
    */
   async purgeExpired(now: number): Promise<number> {
+    return this.trackMaintenance(this.runPurgeExpired(now));
+  }
+
+  private async runPurgeExpired(now: number): Promise<number> {
     const ttlDays = this.configService.get<number>('chatMedia.ttlDays', 0);
-    if (ttlDays <= 0) return 0; // 0 = keep forever
+    if (ttlDays <= 0 || this.closed) return 0; // 0 = keep forever
 
     const cutoff = new Date(now - ttlDays * 24 * 60 * 60 * 1000);
     let cleared = 0;
 
     // Batched, not one pass. The archive's default TTL is 0 (keep forever), so the first run after
-    // an operator sets a retention can face an arbitrarily large backlog — unlike the status store,
-    // whose 24h TTL bounds every batch by construction. Unbatched that backlog broke three ways at
-    // once: tens of thousands of concurrent deletes, and a single `UPDATE ... WHERE id IN (...)`
-    // past the driver's bind-parameter ceiling (SQLite 32766, Postgres 65535) that throws AFTER the
-    // files are already gone — leaving rows pointing at deleted files, and every later tick
-    // repeating the same failure. Draining in bounded batches keeps each statement small and makes
-    // partial progress durable.
+    // an operator sets a retention can face an arbitrarily large backlog. Unbatched that backlog
+    // broke three ways at once: tens of thousands of concurrent deletes, and a single
+    // `UPDATE ... WHERE id IN (...)` past the driver's bind-parameter ceiling (SQLite 32766, Postgres
+    // 65535) that throws AFTER the files are already gone, leaving rows pointing at deleted files and
+    // every later tick repeating the same failure. Draining in bounded batches keeps each statement
+    // small and makes partial progress durable. The batches walk the rows by id, resuming across runs,
+    // so rows whose delete keeps failing are stepped over instead of being re-selected ahead of every
+    // newer row. A batch in which every delete fails ends the run: a missing file already counts as
+    // deleted, so that means the store is down, and walking on would only repeat the failure.
+    //
+    // On SQLite the walk orders by `+id`: a bare `id` lets the planner satisfy ORDER BY from the
+    // primary-key autoindex and visit every row of the table, even with nothing to purge, and
+    // better-sqlite3 runs that scan on the event loop. The unary plus starts the plan from the
+    // createdAt range instead. Postgres rejects unary plus on a uuid and plans this well as it is.
+    const isSqlite = ['sqlite', 'better-sqlite3'].includes(this.repository.manager.connection.options.type);
+    let after = this.purgeCursor;
+    this.purgeCursor = undefined;
     for (let batch = 0; batch < PURGE_MAX_BATCHES_PER_RUN; batch++) {
-      const expired = await this.repository.find({
-        where: { mediaPath: Not(IsNull()), createdAt: LessThan(cutoff) },
-        select: { id: true, mediaPath: true },
-        take: PURGE_BATCH_SIZE,
-      });
+      if (this.closed) break;
+      const qb = this.repository
+        .createQueryBuilder('m')
+        .select(['m.id', 'm.mediaPath'])
+        .where('m.mediaPath IS NOT NULL')
+        .andWhere('m.createdAt < :cutoff', { cutoff });
+      if (after) qb.andWhere('m.id > :after', { after });
+      const expired = await qb
+        .orderBy(isSqlite ? '+m.id' : 'm.id', 'ASC')
+        .limit(PURGE_BATCH_SIZE)
+        .getMany();
       if (expired.length === 0) break;
+      after = expired[expired.length - 1].id;
 
       const clearableIds: string[] = [];
+      let stoppedMidBatch = false;
       for (const row of expired) {
+        if (this.closed) {
+          stoppedMidBatch = true;
+          break;
+        }
         try {
           await this.storageService.deleteFile(row.mediaPath!);
           clearableIds.push(row.id);
@@ -231,22 +503,108 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
         }
       }
 
-      // Every delete in the batch failed: the same rows would be re-selected forever, so stop
-      // rather than spin. The next scheduled run retries them.
-      if (clearableIds.length === 0) break;
+      if (clearableIds.length === 0) {
+        if (!stoppedMidBatch) this.purgeCursor = after;
+        break;
+      }
+      if (this.dbClosed) break;
+      // Rows whose delete failed keep their columns; they are retried once the walk wraps around. So does a row
+      // whose archived marker could not be dropped, which the next run then retries with the file already gone.
+      const markerKept = await this.dropArchivedMarkers(clearableIds);
+      const clearedIds = clearableIds.filter(id => !markerKept.has(id));
+      if (clearedIds.length > 0 && !this.dbClosed) {
+        await this.repository.update(clearedIds, {
+          mediaPath: null as unknown as undefined,
+          mediaMimetype: null as unknown as undefined,
+        });
+        cleared += clearedIds.length;
+      }
+      if (stoppedMidBatch || this.closed) break;
 
-      await this.repository.update(clearableIds, {
-        mediaPath: null as unknown as undefined,
-        mediaMimetype: null as unknown as undefined,
-      });
-      cleared += clearableIds.length;
-
-      // A short batch means the backlog is drained; anything else costs an extra empty query.
+      // A short batch means the backlog is drained and the next run starts over from the lowest id;
+      // a run that hits the batch cap resumes where it stopped.
       if (expired.length < PURGE_BATCH_SIZE) break;
+      if (batch === PURGE_MAX_BATCHES_PER_RUN - 1) this.purgeCursor = after;
     }
 
     if (cleared > 0) this.logger.log(`Chat media retention purge cleared ${cleared} file(s)`);
     return cleared;
+  }
+
+  /**
+   * Under MESSAGE_INLINE_MEDIA=archive a row also points at its file through `metadata.media.archived`, which a
+   * client reads as "the bytes are behind the media route". Drop it once the file is gone, through the same
+   * compare-and-set every metadata writer uses, so a reaction written meanwhile survives. An archive-only row holds
+   * no base64, but a long quoted text or many reactions can still take its metadata past the size checked in bulk,
+   * and nothing caps it: reactions accumulate per sender and a quoted body is whatever the sender sent. A row over
+   * that size is usually an inline copy of the default mode, which never carries the marker. The bulk statement
+   * reads only its size, through OCTET_LENGTH, which SQLite answers from the record header (testing the value
+   * itself there made SQLite load it whole). It is then looked up on its own in the database instead of being read
+   * and rewritten by the compare-and-set. That lookup scans the row's whole metadata, once per expired row, and
+   * better-sqlite3 answers it without a turn of the event loop, so the loop gets one before each lookup rather than
+   * being held for the batch. A shutdown that lands in one of those turns stops the loop and leaves the remaining
+   * rows for the next run. Returns the ids whose marker is still there.
+   */
+  private async dropArchivedMarkers(ids: string[]): Promise<Set<string>> {
+    if (this.dbClosed) return new Set(ids);
+    const marker = '%"archived":true%';
+    const candidates = await this.repository
+      .createQueryBuilder('m')
+      .select('m.id', 'id')
+      .addSelect('OCTET_LENGTH(m.metadata)', 'bytes')
+      .where('m.id IN (:...ids)', { ids })
+      .andWhere(
+        'CASE WHEN OCTET_LENGTH(m.metadata) <= :maxBytes THEN m.metadata LIKE :marker ' +
+          'ELSE OCTET_LENGTH(m.metadata) IS NOT NULL END',
+        { maxBytes: ARCHIVED_MARKER_MAX_METADATA_BYTES, marker },
+      )
+      .getRawMany<{ id: string; bytes: number | string }>();
+    const kept = new Set<string>();
+    for (const [index, { id, bytes }] of candidates.entries()) {
+      if (this.dbClosed) {
+        for (const rest of candidates.slice(index)) kept.add(rest.id);
+        break;
+      }
+      const large = Number(bytes) > ARCHIVED_MARKER_MAX_METADATA_BYTES;
+      if (large) {
+        if (this.stopping) {
+          kept.add(id);
+          continue;
+        }
+        await yieldToEventLoop();
+        if (this.dbClosed) {
+          for (const rest of candidates.slice(index)) kept.add(rest.id);
+          break;
+        }
+        if (this.stopping) {
+          kept.add(id);
+          continue;
+        }
+      }
+      try {
+        if (large) {
+          const marked = await this.repository
+            .createQueryBuilder('m')
+            .where('m.id = :id', { id })
+            .andWhere('m.metadata LIKE :marker', { marker })
+            .getExists();
+          if (!marked) continue;
+        }
+        await updateMessageMetadata(this.repository, { id }, metadata => {
+          const media = metadata.media as Record<string, unknown> | undefined;
+          if (!media || !('archived' in media)) return metadata;
+          const { archived: _archived, ...rest } = media;
+          void _archived;
+          return { ...metadata, media: rest };
+        });
+      } catch (error) {
+        kept.add(id);
+        this.logger.warn(`Failed to drop the archived marker of message ${id}; keeping its row for the next sweep`, {
+          error: String(error),
+        });
+      }
+    }
+    return kept;
   }
 
   /**
@@ -259,11 +617,16 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
    * a file mid-write is never reaped. Returns the count removed.
    */
   async sweepOrphanedMedia(now: number = Date.now()): Promise<number> {
+    return this.trackMaintenance(this.runSweepOrphanedMedia(now));
+  }
+
+  private async runSweepOrphanedMedia(now: number): Promise<number> {
+    if (this.closed) return 0;
     const graceMs = this.configService.get<number>('chatMedia.orphanGraceMs', DEFAULT_ORPHAN_GRACE_MS);
     // Reconciled in chunks rather than as two whole-store sets: with the default TTL of 0 the
     // archive grows without bound, so collecting every key AND every archived row into memory would
     // turn the hourly sweep into a memory spike. Each chunk asks the DB only which of ITS keys are
-    // referenced — an indexed lookup over a bounded key list.
+    // referenced (an indexed lookup over a bounded key list).
     const removed = await sweepOrphanedFiles({
       storage: this.storageService,
       prefix: CHAT_MEDIA_PREFIX,
@@ -277,6 +640,7 @@ export class ChatMediaArchiveService implements OnModuleInit, OnModuleDestroy {
       },
       onDeleteFailed: (file, err) =>
         this.logger.warn(`Failed to delete orphaned chat media ${file}`, { error: String(err) }),
+      stopped: () => this.closed,
     });
     if (removed > 0) this.logger.log(`Chat media orphan sweep removed ${removed} file(s)`);
     return removed;

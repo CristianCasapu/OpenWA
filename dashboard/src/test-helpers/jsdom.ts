@@ -4,8 +4,9 @@
 // module — some modules read `window.location.origin` at import time (useWebSocket).
 
 /**
- * Installs JSDOM globals on globalThis. Idempotent: later calls replace the window with a fresh
- * one, which is what a second test file in the same process would want anyway.
+ * Installs JSDOM globals on globalThis. Call it once per process: a second call swaps window,
+ * document, storage and location, but the constructors (HTMLElement, Node, Event, ...) stay bound
+ * to the first window, because the copy loop below never overwrites a key that already exists.
  */
 export async function installJsdomGlobals(url = 'http://localhost/'): Promise<void> {
   // jsdom ships no bundled types and @types/jsdom is not installed; import it untyped and narrow
@@ -50,4 +51,10 @@ export async function installJsdomGlobals(url = 'http://localhost/'): Promise<vo
   // React 19 only runs act() when this flag is set; Testing Library drives act through it.
   g.IS_REACT_ACT_ENVIRONMENT = true;
   (window as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+  // Testing Library waits one second for a query or a wait to be satisfied, which a loaded machine does not always
+  // grant: the first load of a lazy page, or a page behind several reads, takes longer under load. A wait that is
+  // satisfied returns at once, so a longer deadline costs nothing when nothing is wrong and only a real failure waits
+  // it out. A test that needs a short deadline passes its own timeout.
+  const { configure } = await import('@testing-library/dom');
+  configure({ asyncUtilTimeout: 10_000 });
 }

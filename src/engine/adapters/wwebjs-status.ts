@@ -7,10 +7,12 @@ import {
   StatusPostOptions,
   StatusResult,
 } from '../interfaces/whatsapp-engine.interface';
-import { SerializedWid } from '../types/whatsapp-web-js.types';
+import { SerializedWid, readWid } from '../types/whatsapp-web-js.types';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
-import { toMessageMedia } from './wwebjs-messaging';
-import { type WwebjsEngineHost, withPage, reportPageDeath } from './wwebjs-host';
+import { throwIfCutByReload, toMessageMedia } from './wwebjs-messaging';
+import { isNotice, isUnlistedContentless } from './wwebjs-message-events';
+import { type WwebjsEngineHost, navigationsSeen, requireClient, withPageWrite, reportPageDeath } from './wwebjs-host';
+import { noteVideoLoadTimeout } from './wwebjs-video-load-timeout';
 
 /**
  * The status-post counterpart of `toMessageResult`, but its absent-message case is *narrower* than a
@@ -40,11 +42,19 @@ export function toStatusResult(msg: Message | undefined): StatusResult {
   const id = msg.id as unknown as SerializedWid | undefined;
   const ts = msg.timestamp ? new Date(msg.timestamp * 1000) : new Date();
   return {
-    statusId: id?._serialized ?? id?.$1 ?? '',
+    statusId: readWid(id) ?? '',
     timestamp: ts,
     expiresAt: new Date(ts.getTime() + 24 * 3_600_000),
   };
 }
+
+/**
+ * What a status post answers 409 when WhatsApp Web reloaded its page while the post was running. The post may have
+ * been published, so unlike the reload refusal of a request that posted nothing, it does not say to post it again.
+ */
+export const PAGE_RELOADED_DURING_STATUS_POST =
+  'WhatsApp Web reloaded its page while the status was being posted, and it may or may not have been posted. ' +
+  'Check your status before posting it again.';
 
 /**
  * Status/Stories operations extracted from WhatsAppWebJsAdapter. The adapter keeps the public
@@ -54,14 +64,14 @@ export function toStatusResult(msg: Message | undefined): StatusResult {
 export class WwebjsStatus {
   constructor(private readonly host: WwebjsEngineHost) {}
 
-  /** Post-ensureReady client handle. */
+  /** Post-ensureReady client handle; see {@link requireClient} for a teardown that lands in between. */
   private client(): Client {
-    return this.host.getClient();
+    return requireClient(this.host);
   }
 
-  /** See {@link withPage} for what a dead page answers here. */
+  /** The reads of this delegate: {@link withPageWrite} says what a dead page and an expired timeout answer. */
   private withPage<T>(context: string, op: () => Promise<T>): Promise<T> {
-    return withPage(this.host, context, op);
+    return withPageWrite(this.host, context, op);
   }
 
   async getContactStatuses(): Promise<Status[]> {
@@ -96,13 +106,32 @@ export class WwebjsStatus {
       if (!broadcast?.msgs?.length) {
         continue;
       }
-      const contact = await broadcast.getContact();
+      const eligible = broadcast.msgs.filter(
+        msg =>
+          msg.type !== MessageTypes.REVOKED &&
+          !isNotice(msg, this.host.logger) &&
+          !isUnlistedContentless(msg, this.host.logger),
+      );
+      if (eligible.length === 0) {
+        continue;
+      }
+      let contact: { id: { _serialized: string }; name?: string; pushname?: string };
+      try {
+        contact = await broadcast.getContact();
+      } catch (error) {
+        if (this.host.isPageTransportError(error)) {
+          this.host.reportIfPageTransportError(error, 'collectStatuses');
+          break;
+        }
+        throw error;
+      }
       const contactSummary = {
         id: contact.id._serialized,
         ...(contact.name ? { name: contact.name } : {}),
         ...(contact.pushname ? { pushName: contact.pushname } : {}),
       };
-      for (const msg of broadcast.msgs) {
+      let aborted = false;
+      for (const msg of eligible) {
         const ts = new Date(msg.timestamp * 1000);
         // Reuse the same capped/limited/timeout-bounded inbound media download the live message path
         // uses (capInboundMediaFor), so a seeded status renders identically to one that arrived live.
@@ -111,13 +140,18 @@ export class WwebjsStatus {
           try {
             media = await this.host.capInboundMediaFor(msg);
           } catch (error) {
+            if (this.host.isPageTransportError(error)) {
+              this.host.reportIfPageTransportError(error, 'collectStatuses');
+              aborted = true;
+              break;
+            }
             this.host.logger.warn(`Failed to download media for status ${msg.id._serialized}: ${String(error)}`);
           }
         }
         statuses.push({
           // `deleteStatus` takes this id as its revoke handle, so losing it to the rename makes a
           // listed status unactionable (#747). The contact id above is a Wid and is unaffected.
-          id: ((msg.id as unknown as SerializedWid)?._serialized ?? (msg.id as unknown as SerializedWid)?.$1) || '',
+          id: readWid(msg.id) || '',
           contact: contactSummary,
           type:
             msg.type === MessageTypes.IMAGE
@@ -135,8 +169,23 @@ export class WwebjsStatus {
           expiresAt: new Date(ts.getTime() + 24 * 3_600_000),
         });
       }
+      if (aborted) break;
     }
     return statuses;
+  }
+
+  /**
+   * {@link reportPageDeath} for a status post, which also answers a post that a page reload cut short as
+   * {@link PAGE_RELOADED_DURING_STATUS_POST} (see throwIfCutByReload). The death is reported first, as before.
+   */
+  private async postOnPage<T>(context: string, post: () => Promise<T>): Promise<T> {
+    const since = navigationsSeen(this.host);
+    try {
+      return await reportPageDeath(this.host, context, post);
+    } catch (error) {
+      throwIfCutByReload(this.host, error, since, PAGE_RELOADED_DURING_STATUS_POST);
+      throw error;
+    }
   }
 
   private warnedStatusRecipients = false;
@@ -147,8 +196,9 @@ export class WwebjsStatus {
     // whatsapp-web.js posts a text status by messaging status@broadcast with styling in `extra`
     // (Client.js maps options.extra → page extraOptions → sendStatusTextMsgAction in Utils.js).
     // backgroundColor is a #RRGGBB hex; font is the fontStyle index 0-7.
-    // Non-idempotent: report a dead page, but keep the error as thrown. See reportPageDeath.
-    const msg = await reportPageDeath(this.host, 'postTextStatus', () =>
+    // Non-idempotent: report a dead page and keep the 500 (a failure WhatsApp Web threw in the page
+    // gains its reason). See reportPageDeath and postOnPage.
+    const msg = await this.postOnPage('postTextStatus', () =>
       this.client().sendMessage('status@broadcast', text, {
         extra: {
           ...(options.backgroundColor !== undefined ? { backgroundColor: options.backgroundColor } : {}),
@@ -160,35 +210,40 @@ export class WwebjsStatus {
   }
 
   async postImageStatus(media: MediaInput, options: StatusPostOptions): Promise<StatusResult> {
-    return this.postMediaStatus(media, options);
+    return this.postMediaStatus(media, options, 'image/jpeg');
   }
 
   async postVideoStatus(media: MediaInput, options: StatusPostOptions): Promise<StatusResult> {
-    return this.postMediaStatus(media, options);
+    return this.postMediaStatus(media, options, 'video/mp4');
   }
 
   async postVoiceStatus(media: MediaInput, options: StatusPostOptions): Promise<StatusResult> {
     // `sendAudioAsVoice` is what makes the bubble a voice note rather than an audio file: it becomes
     // `isPtt` inside the page. The waveform is separate — whatsapp-web.js already generates one for
     // any audio going to status, so it appears either way, but only this flag changes the bubble.
-    return this.postMediaStatus(media, options, { sendAudioAsVoice: true });
+    return this.postMediaStatus(media, options, 'audio/ogg; codecs=opus', { sendAudioAsVoice: true });
   }
 
+  /** `fallbackType` labels a URL whose host serves a generic type, which WA Web would deliver as a document. */
   private async postMediaStatus(
     media: MediaInput,
     options: StatusPostOptions,
+    fallbackType: string,
     extra?: { sendAudioAsVoice: true },
   ): Promise<StatusResult> {
     this.host.ensureReady();
     this.warnStatusRecipientsOnce(options);
-    const messageMedia = await toMessageMedia(media, this.host.config.proxy?.url);
-    // Non-idempotent: a replayed post would publish the status twice. See reportPageDeath.
-    const msg = await reportPageDeath(this.host, 'postMediaStatus', () =>
+    const messageMedia = await toMessageMedia(media, this.host.config.proxy?.url, { fallbackType });
+    // Non-idempotent: a replayed post would publish the status twice. See reportPageDeath and postOnPage.
+    const msg = await this.postOnPage('postMediaStatus', () =>
       this.client().sendMessage('status@broadcast', messageMedia, {
         ...(options.caption !== undefined ? { caption: options.caption } : {}),
         ...extra,
       }),
-    );
+    ).catch((error: unknown) => {
+      noteVideoLoadTimeout(this.host, error, messageMedia.mimetype);
+      throw error;
+    });
     return toStatusResult(msg);
   }
 
@@ -210,7 +265,7 @@ export class WwebjsStatus {
     // resolves to no message returns silently, which keeps the documented idempotent 200. Caught
     // outside withPage so a dead page still answers 503 first.
     try {
-      await this.withPage('deleteStatus', () => this.client().revokeStatusMessage(statusId));
+      await withPageWrite(this.host, 'deleteStatus', () => this.client().revokeStatusMessage(statusId));
     } catch (error) {
       if (typeof error === 'string' && error.startsWith('Invalid usage!')) {
         throw new EngineRefusedError("Only the account's own statuses can be deleted");

@@ -1,19 +1,22 @@
 # 30 — Plugin Sandboxing
 
-OpenWA runs **untrusted plugins** (anything loaded from the plugins directory) in an isolated worker
-thread, separate from the first-party built-ins (the two engine adapters) which run in-process. This
+OpenWA runs **user-installed plugins** (anything loaded from the plugins directory) in an isolated
+worker thread, separate from the first-party built-ins (the two engine adapters) which run in-process.
+The worker is fault containment for a buggy or runaway plugin, not a security boundary against a
+malicious one: installing a plugin is full host trust (see
+[SECURITY.md](../SECURITY.md#plugins-are-full-host-trust--by-design)). This
 page describes the security model honestly — what the sandbox guarantees and, just as important, what
 it does not — and what changes for plugin authors.
 
 ## Trust tiers
 
-| Tier                   | Examples                                           | Runs                 | Capabilities                       |
-| ---------------------- | -------------------------------------------------- | -------------------- | ---------------------------------- |
-| **Built-in (trusted)** | the two engine adapters (whatsapp-web.js, baileys) | in-process           | direct, full speed                 |
-| **Untrusted**          | anything in the plugins directory                  | in a `worker_thread` | only via the host-validated bridge |
+| Tier                            | Examples                                           | Runs                 | Capabilities                       |
+| ------------------------------- | -------------------------------------------------- | -------------------- | ---------------------------------- |
+| **Built-in (trusted)**          | the two engine adapters (whatsapp-web.js, baileys) | in-process           | direct, full speed                 |
+| **User-installed (full trust)** | anything in the plugins directory                  | in a `worker_thread` | only via the host-validated bridge |
 
 The loader routes by tier automatically: a plugin registered programmatically is built-in; one loaded
-from disk is untrusted and sandboxed.
+from disk is user-installed and sandboxed.
 
 ## What the sandbox guarantees
 
@@ -30,7 +33,8 @@ from disk is untrusted and sandboxed.
   method — and the router validates the string and mapping-key args before they reach a host service
   (other positional args are passed through as declared types, not re-checked). `ctx.net.fetch` is
   additionally bounded by the host SSRF guard and the manifest `net.allow` host list, so outbound
-  HTTP from a worker is neither ambient nor unrestricted.
+  HTTP through `ctx.net.fetch` is neither ambient nor unrestricted; a direct Node socket opened by
+  the worker is not covered (see the limits below).
 - **Host-initiated dispatches are mediated too.** Besides hooks, the host drives two other bridges into
   the worker over the same request/reply channel: inbound webhooks
   (`ctx.registerWebhook`, gated by the `webhook:ingress` permission and dropped for any route the
@@ -41,13 +45,46 @@ from disk is untrusted and sandboxed.
   host terminates, authenticates and enqueues the delivery first.
 - **Hook safety.** Hook handlers run in the worker and are dispatched with a **time budget**
   (`SANDBOX_HOOK_TIMEOUT_MS`, a hardcoded 5s). A slow or wedged handler is skipped (`continue: true`)
-  so it can never stall the host's hook chain.
+  once the budget runs out, so each sandboxed subscriber can delay the hook chain by at most 5 s per
+  event, never indefinitely.
+  A plain text send may wait up to `SIMULATE_TYPING_MAX_MS` (5 s by default) for typing simulation before the engine send. Do not await sends inside hooks or webhook handlers; start the promise with a `.catch` handler and return promptly. Webhook dispatch remains bounded at 5 s inline, which is every dispatch without the queue, replays included; queued dispatch gets the typing cap plus 5 s, capped at 25 s (10 s by default).
 - **Resource & runaway containment.** Each worker has a heap cap (`maxOldGenerationSizeMb`, a hardcoded
   256 MB). An OOM terminates the worker, not the host. A wedged **lifecycle** call (load/unload) times out
   and tears the worker down, and a crash rejects its in-flight calls — the host survives either way. A
-  runaway **hook** handler (e.g. an infinite synchronous loop) is skipped on the hook timeout so it can't
-  stall the host's hook chain, but the worker keeps running it (pegging a core) until the plugin is
-  reloaded or hits the heap cap — it is contained to its own thread, not instantly force-killed.
+  runaway **hook** handler (e.g. an infinite synchronous loop) is skipped on the hook timeout. After any
+  hook, webhook or search dispatch times out, the host sends the worker a liveness ping that the worker
+  answers before running plugin code. A slow async handler answers at once and keeps running. A worker
+  still working through a backlog of dispatches reads the ping late, but every result it returns counts
+  as an answer. A worker whose event loop is blocked answers nothing for 5 s, so the host terminates it
+  and sets the plugin to `ERROR` (no automatic restart, the same as a crash); the operator re-enables it
+  once fixed. At graceful shutdown every plugin's `onDisable` shares one 10 s cap, and a worker still
+  running at the cap dies with the process.
+- **Bounded worker output.** A loop that never yields posts messages faster than the host's one thread can
+  read them, and the backlog would stall every session and request and grow in native memory, outside the heap
+  cap. The worker therefore limits the log lines and capability calls it posts. `ctx.logger.*` lines are
+  limited to 198 per 10 s: the rest are dropped inside the worker, with one note at the first drop and a count
+  with the first line after the window ends. The two notes bring a window to the 200 messages per 10 s that the
+  host's log relay admits as a backstop. The relay keeps windows of its own, opened when the plugin is enabled
+  and not when the worker's opens, so a burst that straddles a boundary of the relay's window can still lose
+  lines, or a note, there; the relay then logs how many it dropped. At most 64 capability calls are unanswered at
+  once, twice the 32 concurrent calls the host runs. A call made while 64 are waiting is held in the worker and
+  posted, in the order it was made, as each reply frees a slot, so a `Promise.all` over a long list of calls is
+  answered in full. It is refused with a thrown `Error` only when 10,000 calls are already held, which only a
+  loop that never yields reaches. The host's own bound of 32 calls in flight is unchanged: a slow verb past it is
+  refused there. A held call made in a hook handler keeps the hook chain of its dispatch only while the handler runs, so
+  a held send (`ctx.messages.sendText`, `ctx.messages.reply`, `ctx.conversations.send`) still waiting after its handler
+  has returned is refused with the thrown `Error`, as a call past the bound was before calls were held: posted then, it
+  would fire the hooks of the send outside the re-entrancy guard and dispatch the handler again (a loop of more than 64
+  sends nobody awaits). Any other held call is posted as usual, and a handler that awaits its calls is still running
+  when they are posted, so it loses none. A plugin that logs at an ordinary rate never reaches the log limit, and one
+  that awaits its calls one after another never has a call held. Registration is deduplicated but not counted:
+  `ctx.registerWebhook` tells the host about a route once, `ctx.registerSearchProvider` once, and `ctx.registerHook`
+  about an event once, then again only for a handler whose priority is lower than every earlier one for that event,
+  since the host runs the plugin's handlers for an event from one entry, at the lowest priority asked for. A loop that
+  registers new route names or ever lower priorities posts on every pass, and the worker leaves that to the plugin's own
+  code. Output these limits do not cover, such as a message posted to the port directly, is outside the boundary like
+  the other direct access described below. A loop that only spins on its own thread is ended by the liveness check once
+  a dispatch to the plugin times out.
 - **Memory-kind boundary.** The heap cap bounds the V8 heap only. `Buffer`/`ArrayBuffer` allocations
   are native memory outside `maxOldGenerationSizeMb`, and worker threads share the host's address
   space, so a plugin that accumulates Buffers grows host RSS until the container's memory limit
@@ -61,20 +98,35 @@ from disk is untrusted and sandboxed.
 
 A worker still has access to Node built-ins — `require('fs')`, `process`, network sockets — and runs
 as the same uid as OpenWA. The sandbox therefore does **not**, by itself, stop a malicious plugin
-from reading files the OpenWA process can read or making outbound network connections. It protects
-the _integrity_ of the host (no host-object compromise, contained faults, mediated capabilities) — not
-the _confidentiality_ of the host filesystem against deliberate Node-builtin abuse.
+from reading files the OpenWA process can read or making outbound network connections. What it does
+provide is narrower: the worker holds no references to host objects, its faults stay contained, and its
+`ctx.*` calls are mediated. Against a plugin that abuses Node built-ins deliberately, it protects neither
+the integrity nor the confidentiality of the host; see the reach list below.
 
-For genuinely untrusted, third-party plugins, combine the sandbox with **OS-level containment**:
+The bundled compose stack adds **OS-level containment** as defence in depth. It limits what the OpenWA
+process can do to the host; it does not confine a plugin away from anything that process can reach:
 
 - **Run OpenWA in a container.** The image's entrypoint already drops to the non-root `openwa` user
-  (via `gosu`, after fixing volume ownership). The rest of the confinement comes from the bundled
-  `docker-compose.yml`, not from the image: `read_only: true` rootfs with a tmpfs `/tmp`,
-  `no-new-privileges`, and `cap_drop: ALL` with a minimal re-add
-  (`CHOWN`/`DAC_OVERRIDE`/`FOWNER`/`SETGID`/`SETUID`) that only the root entrypoint uses — once `gosu`
-  setuids, the Node process keeps no effective capabilities. Together these bound what any plugin's
-  `fs`/network access can reach; a plain `docker run` of the image gets none of the compose-level
-  settings, so replicate them yourself if you deploy that way.
+  (via `gosu`, after fixing volume ownership), or can be started as that user (uid/gid 997) from the
+  first instruction, with no capabilities added (the chart's `podSecurityContext`). The rest of the
+  confinement comes from the bundled `docker-compose.yml`, not from the image: `read_only: true`
+  rootfs with a tmpfs `/tmp`, `no-new-privileges`, and `cap_drop: ALL` with a minimal re-add
+  (`CHOWN`/`DAC_OVERRIDE`/`FOWNER`/`KILL`/`SETGID`/`SETUID`) that only the root entrypoint and init use —
+  once `gosu` setuids, the Node process keeps no effective capabilities. A plain `docker run` of the image gets
+  none of the compose-level settings, so replicate them yourself if you deploy that way.
+- **What a loaded plugin can still reach.** Everything the OpenWA process can, including:
+  - the process environment through `/proc/self/environ` on Linux, with every secret the deployment
+    passes in (`API_MASTER_KEY`, `API_KEY_PEPPER`, `DATABASE_PASSWORD`, `REDIS_PASSWORD`). The worker's
+    allowlisted `process.env` keeps those secrets out of the object the plugin is handed, not out of
+    reach;
+  - the data volume: the SQLite database, session auth state and `data/.env.generated`;
+  - in the bundled compose stack, the `docker-proxy` sidecar at `tcp://docker-proxy:2375`, which can
+    create a container with a host bind-mount (see
+    [SECURITY.md](../SECURITY.md#docker-socket-proxy--scope-and-residual-risk)). If you do not use the
+    built-in datastore orchestration, disable the proxy with the `docker-compose.override.yml` recipe
+    in the `docker-proxy` comments of `docker-compose.yml`. The Helm chart ships no proxy.
+- **Plugins you do not fully trust** do not belong in the OpenWA process: run them in a separate
+  container or VM and reach OpenWA over its API like any other client.
 - Until a marketplace exists, the standing guidance remains: **install only plugins you trust.**
 
 A stronger isolation variant (child process with Node's permission model, or an `isolated-vm`) is a
@@ -97,7 +149,7 @@ in-process plugin that calls it fails loud rather than silently never firing —
    no class instances with methods, no live references.**
 3. **No ambient host access.** `require('fs')`/`process` etc. still exist in the worker but must not
    be relied on as a capability — anything the plugin legitimately needs should be a declared
-   capability, and OS containment may block direct access.
+   capability.
 4. **Declare your permissions.** A capability call is denied unless the manifest declares it:
    `messages:send` for `ctx.messages`, `engine:read` for `ctx.engine`, `net:fetch` for `ctx.net.fetch`
    (plus a `net.allow` host list), `conversation:send` for `ctx.conversations` / `ctx.handover` /
@@ -118,5 +170,6 @@ Built-in plugins were unaffected and still run in-process.
 | `SANDBOX_MAX_OLD_GEN_MB` (worker `maxOldGenerationSizeMb`) | 256     | per-plugin V8-heap cap; a heap OOM kills the worker, not the host (native/Buffer memory is outside it, see the memory-kind boundary above) |
 | `SANDBOX_HOOK_TIMEOUT_MS`                                  | 5000 ms | budget before a sandboxed hook handler is skipped                                                                                          |
 
-Both are hardcoded constants in the plugin loader — **neither is an environment variable**, so
-changing either requires a code change.
+Both are hardcoded constants (`SANDBOX_MAX_OLD_GEN_MB` in `plugin-loader.service.ts`, `SANDBOX_HOOK_TIMEOUT_MS`
+in `plugin-sandbox-bridge.ts`) — **neither is an environment variable**, so changing either requires a
+code change.

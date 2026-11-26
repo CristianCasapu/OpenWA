@@ -4,7 +4,6 @@ import { ConfigService } from '@nestjs/config';
 import { Repository } from 'typeorm';
 import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
-import { CacheService } from '../../common/cache';
 
 /**
  * SQL for the time-series timestamp bucket, per DB dialect. SQLite has strftime(); Postgres has
@@ -46,8 +45,13 @@ export function maxCreatedAtSql(dbType: string): string {
  * SQL for a top chat's label. `chatName` holds the SENDER's push name, not the chat's: MAX over a group's
  * rows named the group after whichever member sorts last. Only a 1:1 chat's inbound rows carry the name
  * of the chat itself, so groups get null and the dashboard falls back to the chat id.
+ *
+ * The chat id is tested first on purpose: it is in the chatId indexes, so SQLite answers a group's row
+ * without seeking the table row that `direction` and `chatName` live in, which on a table of large rows
+ * is most of the cost (1.7 s down to 0.6 s over 59k messages, most of them in groups).
  */
-const CHAT_LABEL_SQL = `MAX(CASE WHEN m.direction = '${MessageDirection.INCOMING}' AND m.chatId NOT LIKE '%@g.us' THEN m.chatName END)`;
+const chatLabelSql = (alias: string): string =>
+  `MAX(CASE WHEN ${alias}.chatId NOT LIKE '%@g.us' AND ${alias}.direction = '${MessageDirection.INCOMING}' THEN ${alias}.chatName END)`;
 
 export interface OverviewStats {
   sessions: {
@@ -92,23 +96,28 @@ export class StatsService {
    * dashboard polling would otherwise re-run them on every request. TTL-only invalidation:
    * entries expire after stats.cacheTtlMs; there is no write-path hook. Session-scoped entries
    * are additionally re-validated on serve (getSessionStats), so a deleted session is not
-   * resurrected from the memo. Key cardinality is
-   * bounded (4 global shapes + one per session), so no size eviction is needed.
+   * resurrected from the memo. Every finished computation also drops the entries that have expired, so
+   * the entries of deleted sessions nobody asks for again do not accumulate. Concurrent misses
+   * on one key share a single computation (`inflight`), so an expired entry costs one scan, not one
+   * per waiting request; a rejection is handed to every waiter and never stored.
    */
   private readonly memo = new Map<string, { expiresAt: number; value: unknown }>();
+  private readonly inflight = new Map<string, Promise<unknown>>();
 
   constructor(
     @InjectRepository(Session, 'data')
     private readonly sessionRepo: Repository<Session>,
     @InjectRepository(Message, 'data')
     private readonly messageRepo: Repository<Message>,
-    private readonly cacheService: CacheService,
     private readonly configService: ConfigService,
   ) {}
 
   /** The data-connection dialect ('sqlite' | 'postgres'), used to pick portable date SQL. */
   private get dataDbType(): string {
-    return this.messageRepo.manager.dataSource.options.type;
+    return (
+      this.messageRepo.manager?.dataSource?.options?.type ??
+      this.configService.get<string>('dataDatabase.type', 'sqlite')
+    );
   }
 
   /** Memo TTL in ms; 0 disables memoization (every request hits the DB). Read per call. */
@@ -116,16 +125,36 @@ export class StatsService {
     return this.configService.get<number>('stats.cacheTtlMs', 30000);
   }
 
-  /** Returns the memoized value for `key` while fresh; otherwise computes, stores, returns it. */
-  private async memoized<T>(key: string, compute: () => Promise<T>): Promise<T> {
+  /**
+   * Returns the memoized value for `key` while fresh; otherwise joins the computation already
+   * running for it, or starts one. The TTL runs from completion, so a scan slower than the TTL does
+   * not store an entry that is already stale. The identity check keeps a flight that was dropped
+   * (getSessionStats on a deleted session) from writing its result back.
+   */
+  private memoized<T>(key: string, compute: () => Promise<T>): Promise<T> {
     const ttl = this.memoTtlMs;
     if (ttl <= 0) return compute();
-    const now = Date.now();
     const hit = this.memo.get(key);
-    if (hit && hit.expiresAt > now) return hit.value as T;
-    const value = await compute();
-    this.memo.set(key, { expiresAt: now + ttl, value });
-    return value;
+    if (hit && hit.expiresAt > Date.now()) return Promise.resolve(hit.value as T);
+    const pending = this.inflight.get(key);
+    if (pending) return pending as Promise<T>;
+    const flight: Promise<T> = compute().then(
+      value => {
+        if (this.inflight.get(key) === flight) {
+          this.inflight.delete(key);
+          const now = Date.now();
+          for (const [memoKey, entry] of this.memo) if (entry.expiresAt <= now) this.memo.delete(memoKey);
+          this.memo.set(key, { expiresAt: now + ttl, value });
+        }
+        return value;
+      },
+      (err: unknown) => {
+        if (this.inflight.get(key) === flight) this.inflight.delete(key);
+        throw err;
+      },
+    );
+    this.inflight.set(key, flight);
+    return flight;
   }
 
   async getOverview(): Promise<OverviewStats> {
@@ -158,7 +187,7 @@ export class StatsService {
       .createQueryBuilder('m')
       .select('m.direction', 'direction')
       .addSelect('COUNT(*)', 'count')
-      .where('m.createdAt >= :todayStart', { todayStart })
+      .where('m.createdAt >= :todayStart', { todayStart: this.toBoundaryParam(todayStart) })
       .groupBy('m.direction')
       .getRawMany<{ direction: string; count: string }>();
 
@@ -170,13 +199,6 @@ export class StatsService {
     // Count failed messages
     const failed = await this.messageRepo.count({
       where: { status: MessageStatus.FAILED },
-    });
-
-    // Cache session stats
-    await this.cacheService.setSessionsStats({
-      active,
-      total: sessions.length,
-      byStatus,
     });
 
     return {
@@ -208,11 +230,12 @@ export class StatsService {
     // By type. Rows with no body AND no metadata are content-less system/event rows (e.g. @lid
     // privacy-user events the engine maps to `unknown`) — counting them would put a misleading
     // "unknown" slice in the by-type chart, so they're excluded from the aggregation.
+    const sinceParam = this.toBoundaryParam(since);
     const byTypeRaw = await this.messageRepo
       .createQueryBuilder('m')
       .select('m.type', 'type')
       .addSelect('COUNT(*)', 'count')
-      .where('m.createdAt >= :since', { since })
+      .where('m.createdAt >= :since', { since: sinceParam })
       // Parenthesized: TypeORM does not wrap an andWhere, so a bare OR would escape the period bound.
       .andWhere("((m.body IS NOT NULL AND m.body != '') OR m.metadata IS NOT NULL)")
       .groupBy('m.type')
@@ -229,7 +252,7 @@ export class StatsService {
       .select('m.sessionId', 'sessionId')
       .addSelect('m.direction', 'direction')
       .addSelect('COUNT(*)', 'count')
-      .where('m.createdAt >= :since', { since })
+      .where('m.createdAt >= :since', { since: sinceParam })
       .groupBy('m.sessionId')
       .addGroupBy('m.direction')
       .getRawMany<{ sessionId: string; direction: string; count: string }>();
@@ -253,19 +276,7 @@ export class StatsService {
       ...stats,
     }));
 
-    // Top chats
-    const topChats = await this.messageRepo
-      .createQueryBuilder('m')
-      .select('m.chatId', 'chatId')
-      .addSelect('COUNT(*)', 'messageCount')
-      .addSelect(CHAT_LABEL_SQL, 'chatName')
-      .where('m.createdAt >= :since', { since })
-      .groupBy('m.chatId')
-      // Order by the aggregate expression, not the "messageCount" alias: Postgres folds an unquoted
-      // ORDER BY messageCount to lowercase and 42703s against the quoted alias (SQLite tolerated it).
-      .orderBy('COUNT(*)', 'DESC')
-      .limit(10)
-      .getRawMany<{ chatId: string; messageCount: string; chatName: string | null }>();
+    const topChats = await this.getTopChats(since);
 
     return {
       timeSeries,
@@ -279,6 +290,46 @@ export class StatsService {
     };
   }
 
+  /** The ten chats with the most messages since `since`, each 1:1 chat with its name. */
+  private async getTopChats(
+    since: Date,
+  ): Promise<Array<{ chatId: string; messageCount: string; chatName: string | null }>> {
+    if (this.dataDbType === 'postgres') {
+      return (
+        this.messageRepo
+          .createQueryBuilder('m')
+          .select('m.chatId', 'chatId')
+          .addSelect('COUNT(*)', 'messageCount')
+          .addSelect(chatLabelSql('m'), 'chatName')
+          .where('m.createdAt >= :since', { since })
+          .groupBy('m.chatId')
+          // Order by the aggregate expression, not the "messageCount" alias: Postgres folds an unquoted
+          // ORDER BY messageCount to lowercase and 42703s against the quoted alias.
+          .orderBy('COUNT(*)', 'DESC')
+          .limit(10)
+          .getRawMany<{ chatId: string; messageCount: string; chatName: string | null }>()
+      );
+    }
+    // SQLite keeps no statistics, so for GROUP BY m.chatId it reads the whole table in chatId index order
+    // rather than the createdAt range, however narrow: 3.2 s over 59k messages for a window of 306, and
+    // better-sqlite3 runs it on the event loop, so every request waits. Materializing the window first
+    // makes the createdAt index drive the read (21 ms for the same window). The window is still built by
+    // the query builder, which formats the date parameter the way the column is stored; the TypeORM SQLite
+    // driver cannot emit the MATERIALIZED keyword itself.
+    const [window, params] = this.messageRepo
+      .createQueryBuilder('m')
+      .select('m.chatId', 'chatId')
+      .addSelect('m.chatName', 'chatName')
+      .addSelect('m.direction', 'direction')
+      .where('m.createdAt >= :since', { since: this.toBoundaryParam(since) })
+      .getQueryAndParameters();
+    return this.messageRepo.manager.query(
+      `WITH w AS MATERIALIZED (${window}) SELECT w.chatId AS "chatId", COUNT(*) AS "messageCount", ` +
+        `${chatLabelSql('w')} AS "chatName" FROM w GROUP BY w.chatId ORDER BY COUNT(*) DESC LIMIT 10`,
+      params,
+    );
+  }
+
   async getSessionStats(sessionId: string): Promise<SessionStats> {
     // The memo has no write-path hook, so a `session:<id>` entry can outlive its session row and
     // would keep serving a deleted session's stats until the TTL expires. Re-check existence on
@@ -287,6 +338,7 @@ export class StatsService {
     const key = `session:${sessionId}`;
     if ((await this.sessionRepo.count({ where: { id: sessionId } })) === 0) {
       this.memo.delete(key);
+      this.inflight.delete(key);
       throw new NotFoundException('Session not found');
     }
     return this.memoized(key, () => this.loadSessionStats(sessionId));
@@ -313,7 +365,7 @@ export class StatsService {
     const todayCount = await this.messageRepo
       .createQueryBuilder('m')
       .where('m.sessionId = :sessionId', { sessionId })
-      .andWhere('m.createdAt >= :todayStart', { todayStart })
+      .andWhere('m.createdAt >= :todayStart', { todayStart: this.toBoundaryParam(todayStart) })
       .getCount();
 
     const sent = parseInt(stats.find(s => s.direction === 'outgoing')?.count || '0');
@@ -330,7 +382,7 @@ export class StatsService {
       .select('m.chatId', 'chatId')
       .addSelect('COUNT(*)', 'count')
       .addSelect(maxCreatedAtSql(this.dataDbType), 'lastActive')
-      .addSelect(CHAT_LABEL_SQL, 'chatName')
+      .addSelect(chatLabelSql('m'), 'chatName')
       .where('m.sessionId = :sessionId', { sessionId })
       .groupBy('m.chatId')
       .orderBy('count', 'DESC')
@@ -365,6 +417,17 @@ export class StatsService {
     }
   }
 
+  private toBoundaryParam(date: Date): Date | string {
+    if (this.dataDbType === 'postgres') return date;
+    const p2 = (n: number): string => String(n).padStart(2, '0');
+    const p3 = (n: number): string => String(n).padStart(3, '0');
+    const base =
+      `${date.getUTCFullYear()}-${p2(date.getUTCMonth() + 1)}-${p2(date.getUTCDate())} ` +
+      `${p2(date.getUTCHours())}:${p2(date.getUTCMinutes())}:${p2(date.getUTCSeconds())}`;
+    const ms = date.getUTCMilliseconds();
+    return ms === 0 ? base : `${base}.${p3(ms)}`;
+  }
+
   private async getTimeSeries(since: Date, interval: 'hour' | 'day'): Promise<TimeSeriesPoint[]> {
     // Alias the bucket as `bucket`, not `timestamp`: `timestamp` is a reserved type keyword in
     // PostgreSQL, so `GROUP BY timestamp` is not read as the output alias and the query 500s
@@ -375,7 +438,7 @@ export class StatsService {
       .select(timeSeriesTimestampSql(this.dataDbType, interval), 'bucket')
       .addSelect(`SUM(CASE WHEN m.direction = 'outgoing' THEN 1 ELSE 0 END)`, 'sent')
       .addSelect(`SUM(CASE WHEN m.direction = 'incoming' THEN 1 ELSE 0 END)`, 'received')
-      .where('m.createdAt >= :since', { since })
+      .where('m.createdAt >= :since', { since: this.toBoundaryParam(since) })
       .groupBy('bucket')
       .orderBy('bucket', 'ASC')
       .getRawMany<{ bucket: string; sent: string; received: string }>();
@@ -396,7 +459,7 @@ export class StatsService {
       .addSelect(`SUM(CASE WHEN m.direction = 'outgoing' THEN 1 ELSE 0 END)`, 'sent')
       .addSelect(`SUM(CASE WHEN m.direction = 'incoming' THEN 1 ELSE 0 END)`, 'received')
       .where('m.sessionId = :sessionId', { sessionId })
-      .andWhere('m.createdAt >= :since', { since })
+      .andWhere('m.createdAt >= :since', { since: this.toBoundaryParam(since) })
       .groupBy('hour')
       .orderBy('hour', 'ASC')
       .getRawMany<{ hour: string; sent: string; received: string }>();

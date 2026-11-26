@@ -31,6 +31,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'MEDIA_DOWNLOAD_MAX_BYTES',
   'MEDIA_DOWNLOAD_TIMEOUT_MS',
   'INBOUND_MEDIA_CONCURRENCY',
+  'INBOUND_MEDIA_GLOBAL_CONCURRENCY',
   // Whether a caller-supplied URL is fetched through the named session's egress proxy.
   'SESSION_PROXY_URL_FETCH',
   // Database selection + connection details (#488)
@@ -49,6 +50,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'STORAGE_TYPE',
   'STORAGE_LOCAL_PATH',
   'S3_BUCKET',
+  'S3_KEY_PREFIX',
   'S3_ENDPOINT',
   'S3_REGION',
   'S3_ACCESS_KEY_ID',
@@ -63,6 +65,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'CHAT_MEDIA_ARCHIVE_OUTBOUND',
   'CHAT_MEDIA_ARCHIVE_MAX_BYTES',
   'CHAT_MEDIA_ARCHIVE_TTL_DAYS',
+  'MESSAGE_INLINE_MEDIA',
   'CHAT_MEDIA_ORPHAN_SWEEP_INTERVAL_MS',
   'CHAT_MEDIA_ORPHAN_GRACE_MS',
   // Send pacing. Blank-forwarded by compose like the chat-media keys, so an operator who sets
@@ -86,6 +89,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'SESSION_LEASE_HEARTBEAT_MS',
   'SESSION_TAKEOVER_SWEEP_MS',
   'SESSION_PROXY_TIMEOUT_MS',
+  'SESSION_PROXY_SECRET',
   // Autoreply rule cap, blank-forwarded like the knobs above so an operator who sets nothing does
   // not have an empty string shadow a value in .env / data/.env.generated.
   'AUTOMATION_MAX_PER_SESSION',
@@ -102,6 +106,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'SIMULATE_TYPING',
   'MCP_ENABLED',
   'SEARCH_ENABLED',
+  'SEARCH_CONTAINS_ENABLED',
   'SERVE_DASHBOARD',
   'CACHE_ENABLED',
   'DATABASE_LOGGING',
@@ -134,10 +139,15 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'API_MASTER_KEY',
   'TRUSTED_PROXIES',
   'CSP_UPGRADE_INSECURE_REQUESTS',
-  // whatsapp-web.js launch knobs: the WhatsApp Web version pin, its remote HTML template, and the
-  // first-boot init wait raised for slow hosts.
+  'DASHBOARD_SESSION_TTL_MS',
+  'DASHBOARD_SESSION_COOKIE_SECURE',
+  'HOOK_PRE_EGRESS_FAIL_CLOSED',
+  // whatsapp-web.js launch knobs: the WhatsApp Web version pin, its remote HTML template,
+  // integrity verification controls, and the first-boot init wait raised for slow hosts.
   'WWEBJS_WEB_VERSION',
   'WWEBJS_WEB_VERSION_REMOTE_PATH',
+  'WWEBJS_WEB_VERSION_SHA256',
+  'WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED',
   'WWEBJS_AUTH_TIMEOUT_MS',
   // The remainder of the documented knob set, forwarded blank once the compose forwarding list was
   // completed (compose-parity.spec.ts now derives the required forwards from .env.example, so every
@@ -149,6 +159,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'VALIDATION_ERROR_DETAIL',
   'MCP_READONLY',
   'MCP_RATE_LIMIT_MAX',
+  'MCP_MAX_RESULT_BYTES',
   'MCP_RATE_LIMIT_WINDOW_MS',
   'MCP_IP_RATE_LIMIT_MAX',
   'MCP_IP_RATE_LIMIT_WINDOW_MS',
@@ -166,7 +177,9 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'WEBHOOK_MAX_PAYLOAD_BYTES',
   'WEBHOOK_MAX_PER_SESSION',
   'WEBHOOK_FAILURE_RETENTION_DAYS',
+  'WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS',
   'WEBHOOK_WORKER_CONCURRENCY',
+  'WEBHOOK_DEGRADED_SESSION_CONCURRENCY',
   'INGRESS_INSTANCE_LIMIT',
   'INGRESS_INSTANCE_TTL',
   'INGRESS_IP_LIMIT',
@@ -196,9 +209,13 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'DATABASE_IDLE_TIMEOUT_MS',
   'DATABASE_CONNECTION_TIMEOUT_MS',
   'MAIN_DATABASE_NAME',
+  'SQLITE_JOURNAL_MODE',
   'REDIS_USERNAME',
   'REDIS_PASSWORD',
   'REDIS_CONNECT_TIMEOUT_MS',
+  'REDIS_TLS',
+  'REDIS_CACHE_DB',
+  'QUEUE_PREFIX',
   'MAX_CONCURRENT_SESSIONS',
   'BAILEYS_AUTH_DIR',
   'BAILEYS_BROWSER_NAME',
@@ -206,6 +223,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'BAILEYS_MESSAGE_STORE_LIMIT',
   'BAILEYS_SESSION_STORE_MAX_ENTRIES',
   'BAILEYS_CHAT_STATE_CACHE_MAX',
+  'BAILEYS_GROUP_METADATA_CACHE_TTL_MS',
   'WWEBJS_ONBOARDING_CONTINUE_LABELS',
   'SHUTDOWN_DELAY_MS',
   'SIMULATE_TYPING_MAX_MS',
@@ -215,9 +233,9 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'STATUS_MEDIA_MAX_BYTES',
   'STATUS_ORPHAN_SWEEP_INTERVAL_MS',
   'STATUS_ORPHAN_GRACE_MS',
-  'STORAGE_LIST_MAX_FILES',
   'STORAGE_IMPORT_MAX_BYTES',
   'STORAGE_IMPORT_MAX_ENTRIES',
+  'STORAGE_IMPORT_MAX_TOTAL_BYTES',
   'STORAGE_EXPORT_TTL_MS',
   'STORAGE_EXPORT_SWEEP_MAX_AGE_MS',
   'S3_REPROBE_INTERVAL_MS',
@@ -231,6 +249,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'PLUGIN_STORAGE_MAX_BYTES',
   'UPDATE_CHECK_ENABLED',
   'AUDIT_RETENTION_DAYS',
+  'MESSAGE_RETENTION_DAYS',
   'BULK_MAX_CONCURRENT_BATCHES',
   'TEMPLATE_RENDER_MAX_CHARS',
   'STATS_CACHE_TTL_MS',
@@ -239,6 +258,8 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'LOG_FORMAT',
   'BASE_URL',
   'DASHBOARD_URL',
+  'DOCKER_HOST',
+  'DOCKER_ALLOW_LOCAL_SOCKET',
 ];
 
 export function clearBlankEnv(env: NodeJS.ProcessEnv, keys: string[]): void {
@@ -281,10 +302,10 @@ export function isOsProvidedEnv(key: string): boolean {
  * OR by the project `.env`, both of which load with `override: false` and therefore win over the
  * dashboard-saved file for good.
  *
- * Distinct from `osEnvKeys` on purpose. That snapshot answers "may this value win over the file being
- * WRITTEN?" for the save-config guard, where only a host value counts. This one answers "can the
- * dashboard change this setting at all?", and there a project `.env` pins exactly as hard as an
- * orchestrator variable does.
+ * Distinct from `osEnvKeys` on purpose. That snapshot records what the host supplied; the save-config
+ * guard now reads both snapshots, since the host and the project .env both outrank the file being
+ * WRITTEN. This one answers "can the dashboard change this setting at all?", and there a project
+ * `.env` pins exactly as hard as an orchestrator variable does.
  */
 let pinnedEnvKeys: Set<string> | null = null;
 

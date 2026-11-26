@@ -1,5 +1,5 @@
 import { LogLevel } from '../common/services/logger.service';
-import { validateEnv } from './env.validation';
+import { s3EndpointError, validateEnv } from './env.validation';
 
 /** Regression locks for boot-time env validation (no silent coercion). */
 describe('validateEnv', () => {
@@ -67,6 +67,13 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ MEDIA_DOWNLOAD_TIMEOUT_MS: '30000' })).not.toThrow();
   });
 
+  it('accepts 0 for INBOUND_MEDIA_GLOBAL_CONCURRENCY (off) and rejects a negative or suffixed value', () => {
+    expect(() => validateEnv({ INBOUND_MEDIA_GLOBAL_CONCURRENCY: '0' })).not.toThrow();
+    expect(() => validateEnv({ INBOUND_MEDIA_GLOBAL_CONCURRENCY: '16' })).not.toThrow();
+    expect(() => validateEnv({ INBOUND_MEDIA_GLOBAL_CONCURRENCY: '-1' })).toThrow(/INBOUND_MEDIA_GLOBAL_CONCURRENCY/);
+    expect(() => validateEnv({ INBOUND_MEDIA_GLOBAL_CONCURRENCY: '4x' })).toThrow(/INBOUND_MEDIA_GLOBAL_CONCURRENCY/);
+  });
+
   // Unset and empty stay the operator's way of taking the default; compose forwards a blank.
   it('leaves an unset or blank media knob alone', () => {
     expect(() => validateEnv({})).not.toThrow();
@@ -77,6 +84,15 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ DATABASE_PORT: 'abc' })).toThrow(/DATABASE_PORT/);
     expect(() => validateEnv({ PORT: '70000' })).toThrow(/PORT/);
     expect(() => validateEnv({ PORT: '2785' })).not.toThrow();
+  });
+
+  // main.ts listens on the raw PORT and the image healthcheck puts it in a URL verbatim, so a padded
+  // value would boot on 2785 while every probe of `http://localhost:2785 /...` fails as malformed.
+  it('rejects a PORT with surrounding whitespace and takes only an empty one as unset', () => {
+    expect(() => validateEnv({ PORT: '2785 ' })).toThrow(/PORT/);
+    expect(() => validateEnv({ PORT: ' 8080' })).toThrow(/PORT/);
+    expect(() => validateEnv({ PORT: '   ' })).toThrow(/PORT/);
+    expect(() => validateEnv({ PORT: '' })).not.toThrow();
   });
 
   it('rejects a non-numeric database timeout knob (a typo would become NaN and break the pg pool)', () => {
@@ -95,6 +111,21 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ STORAGE_TYPE: 'ss' })).toThrow(/STORAGE_TYPE/);
     expect(() => validateEnv({ STORAGE_TYPE: 'local' })).not.toThrow();
     expect(() => validateEnv({ STORAGE_TYPE: 's3' })).not.toThrow();
+  });
+
+  it('accepts MESSAGE_INLINE_MEDIA inline or archive, and refuses a typo', () => {
+    expect(() => validateEnv({ MESSAGE_INLINE_MEDIA: 'inline' })).not.toThrow();
+    expect(() => validateEnv({ MESSAGE_INLINE_MEDIA: 'archive', CHAT_MEDIA_ARCHIVE_ENABLED: 'true' })).not.toThrow();
+    expect(() => validateEnv({ MESSAGE_INLINE_MEDIA: 'archived' })).toThrow(/MESSAGE_INLINE_MEDIA must be one of/);
+  });
+
+  it('refuses MESSAGE_INLINE_MEDIA=archive without the archiver, which would silently do nothing', () => {
+    expect(() => validateEnv({ MESSAGE_INLINE_MEDIA: 'archive' })).toThrow(
+      /MESSAGE_INLINE_MEDIA=archive needs CHAT_MEDIA_ARCHIVE_ENABLED=true/,
+    );
+    expect(() => validateEnv({ MESSAGE_INLINE_MEDIA: 'archive', CHAT_MEDIA_ARCHIVE_ENABLED: 'false' })).toThrow(
+      /needs CHAT_MEDIA_ARCHIVE_ENABLED=true/,
+    );
   });
 
   // The runtime compares these raw (`=== 'postgres'`, the engine plugin lookup, `=== 's3'`), so a
@@ -126,6 +157,15 @@ describe('validateEnv', () => {
     );
     expect(() => validateEnv({ MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES: '8388608' })).not.toThrow();
     expect(() => validateEnv({ MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES: '0' })).not.toThrow();
+  });
+
+  it('rejects a malformed MCP_MAX_RESULT_BYTES (a `100k` would silently mean no cap) and accepts 0 and a byte count', () => {
+    for (const bad of ['100k', '-1', '1.5', 'abc', '1e5']) {
+      expect(() => validateEnv({ MCP_MAX_RESULT_BYTES: bad })).toThrow(/MCP_MAX_RESULT_BYTES/);
+    }
+    expect(() => validateEnv({ MCP_MAX_RESULT_BYTES: '0' })).not.toThrow();
+    expect(() => validateEnv({ MCP_MAX_RESULT_BYTES: '100000' })).not.toThrow();
+    expect(() => validateEnv({})).not.toThrow();
   });
 
   it('rejects a NODE_ENV typo instead of silently selecting the permissive branch', () => {
@@ -164,13 +204,22 @@ describe('validateEnv', () => {
     expect(() => validateEnv({})).not.toThrow();
   });
 
-  it('rejects 0 for a rate-limit limit or the webhook timeout (self-DoS), but allows 0 where it is meaningful', () => {
+  it('rejects 0 for a rate-limit limit or window or the webhook timeout (self-DoS), but allows 0 where it is meaningful', () => {
     expect(() => validateEnv({ RATE_LIMIT_SHORT_LIMIT: '0' })).toThrow(/RATE_LIMIT_SHORT_LIMIT/);
     expect(() => validateEnv({ RATE_LIMIT_MEDIUM_LIMIT: '0' })).toThrow(/RATE_LIMIT_MEDIUM_LIMIT/);
     expect(() => validateEnv({ RATE_LIMIT_LONG_LIMIT: '0' })).toThrow(/RATE_LIMIT_LONG_LIMIT/);
     expect(() => validateEnv({ WEBHOOK_TIMEOUT: '0' })).toThrow(/WEBHOOK_TIMEOUT/);
-    // 0 stays valid where it has a real meaning: unlimited sessions, no webhook retries, a TTL.
-    expect(() => validateEnv({ MAX_CONCURRENT_SESSIONS: '0', RATE_LIMIT_SHORT_TTL: '0' })).not.toThrow();
+    // A 0 window expires every hit as it lands, which switches that tier off just as a 0 limit would.
+    for (const key of [
+      'RATE_LIMIT_SHORT_TTL',
+      'RATE_LIMIT_MEDIUM_TTL',
+      'RATE_LIMIT_LONG_TTL',
+      'INGRESS_INSTANCE_TTL',
+    ]) {
+      expect(() => validateEnv({ [key]: '0' })).toThrow(new RegExp(`${key} must be a positive integer`));
+    }
+    // 0 stays valid where it has a real meaning: unlimited sessions, no webhook retry backoff.
+    expect(() => validateEnv({ MAX_CONCURRENT_SESSIONS: '0', WEBHOOK_RETRY_DELAY: '0' })).not.toThrow();
     // a positive value still passes
     expect(() => validateEnv({ RATE_LIMIT_SHORT_LIMIT: '10', WEBHOOK_TIMEOUT: '10000' })).not.toThrow();
   });
@@ -180,6 +229,15 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ INFLIGHT_BODY_BUDGET_BYTES: '100mb' })).toThrow(/INFLIGHT_BODY_BUDGET_BYTES/);
     expect(() => validateEnv({ INFLIGHT_BODY_BUDGET_BYTES: '-5' })).toThrow(/INFLIGHT_BODY_BUDGET_BYTES/);
     expect(() => validateEnv({ INFLIGHT_BODY_BUDGET_BYTES: '104857600' })).not.toThrow();
+  });
+
+  it('rejects a BODY_SIZE_LIMIT that refuses every body or would silently fall back to the default', () => {
+    for (const value of ['0', '0kb', '0.5', '50M', '50MiB', '50 MiB', 'abc']) {
+      expect(() => validateEnv({ BODY_SIZE_LIMIT: value })).toThrow(/BODY_SIZE_LIMIT must be a positive size/);
+    }
+    for (const value of ['25mb', '1.5gb', '1048576', '50 MB']) {
+      expect(() => validateEnv({ BODY_SIZE_LIMIT: value })).not.toThrow();
+    }
   });
 
   it('rejects a negative/non-integer webhook fan-out knob (0 is a documented escape hatch)', () => {
@@ -199,6 +257,43 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ AUDIT_RETENTION_DAYS: '0' })).not.toThrow();
     expect(() => validateEnv({ AUDIT_RETENTION_DAYS: '-1' })).not.toThrow();
     expect(() => validateEnv({ AUDIT_RETENTION_DAYS: '90' })).not.toThrow();
+  });
+
+  it('rejects a non-integer message retention and accepts 0 and negatives as "keep forever"', () => {
+    expect(() => validateEnv({ MESSAGE_RETENTION_DAYS: '30d' })).toThrow(/MESSAGE_RETENTION_DAYS/);
+    expect(() => validateEnv({ MESSAGE_RETENTION_DAYS: '0' })).not.toThrow();
+    expect(() => validateEnv({ MESSAGE_RETENTION_DAYS: '-1' })).not.toThrow();
+    expect(() => validateEnv({ MESSAGE_RETENTION_DAYS: '30' })).not.toThrow();
+    expect(() => validateEnv({ MESSAGE_RETENTION_DAYS: '36500' })).not.toThrow();
+    expect(() => validateEnv({ MESSAGE_RETENTION_DAYS: '36501' })).toThrow(/MESSAGE_RETENTION_DAYS.*36500/);
+  });
+
+  // A "keep forever" row of nines binds on SQLite as a truncated year that sorts after today, so the
+  // prune would delete every row. Each retention window shares the message-retention cap.
+  it.each([
+    'AUDIT_RETENTION_DAYS',
+    'CHAT_MEDIA_ARCHIVE_TTL_DAYS',
+    'WEBHOOK_FAILURE_RETENTION_DAYS',
+    'WEBHOOK_OUTBOX_RETENTION_DAYS',
+    'INGRESS_RETENTION_DAYS',
+    'INGRESS_DEDUP_RETENTION_DAYS',
+  ])('rejects a %s above 36500 days', key => {
+    expect(() => validateEnv({ [key]: '9999999' })).toThrow(new RegExp(`${key} must be at most 36500`));
+    expect(() => validateEnv({ [key]: '36501' })).toThrow(new RegExp(`${key} must be at most 36500`));
+    expect(() => validateEnv({ [key]: '36500' })).not.toThrow();
+  });
+
+  // The same 36500-day cutoff bound, in hours. A malformed value fell back to 0 downstream, which keeps no
+  // payload on a failure row and leaves the redrive endpoint nothing to replay, with no boot error.
+  it('rejects a malformed or oversized WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS and keeps 0 (no payload kept)', () => {
+    const key = 'WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS';
+    for (const bad of ['24h', '-1', '1.5']) {
+      expect(() => validateEnv({ [key]: bad })).toThrow(new RegExp(`${key} must be a non-negative integer`));
+    }
+    expect(() => validateEnv({ [key]: '876001' })).toThrow(new RegExp(`${key} must be at most 876000`));
+    for (const ok of ['0', '24', '876000']) {
+      expect(() => validateEnv({ [key]: ok })).not.toThrow();
+    }
   });
 
   it('rejects a non-positive / non-integer WEBHOOK_MAX_PAYLOAD_BYTES (0 would reject every dispatch)', () => {
@@ -254,6 +349,13 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ DATABASE_SSL: 'require' })).toThrow(/DATABASE_SSL/);
     expect(() => validateEnv({ DATABASE_SSL_REJECT_UNAUTHORIZED: '0' })).toThrow(/DATABASE_SSL_REJECT_UNAUTHORIZED/);
     expect(() => validateEnv({ MAIN_DATABASE_SYNCHRONIZE: 'False' })).toThrow(/MAIN_DATABASE_SYNCHRONIZE/);
+    // The data connection's flag: any spelling but `true` ran the SQLite migration chain instead.
+    for (const typo of ['True', 'TRUE', '1', 'yes']) {
+      expect(() => validateEnv({ DATABASE_SYNCHRONIZE: typo })).toThrow(/DATABASE_SYNCHRONIZE must be "true"/);
+    }
+    for (const ok of ['true', 'false', '']) {
+      expect(() => validateEnv({ DATABASE_SYNCHRONIZE: ok })).not.toThrow();
+    }
     expect(() => validateEnv({ ALLOW_UNSIGNED_INGRESS: 'yes' })).toThrow(/ALLOW_UNSIGNED_INGRESS/);
     expect(() => validateEnv({ ALLOW_DEV_API_KEY: '1' })).toThrow(/ALLOW_DEV_API_KEY/);
     expect(() => validateEnv({ WEBHOOK_SSRF_PROTECT: 'off' })).toThrow(/WEBHOOK_SSRF_PROTECT/);
@@ -339,6 +441,12 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ SEARCH_PROVIDER: 'none' })).not.toThrow();
     // Unset is accepted (the configuration default of 'auto' applies downstream).
     expect(() => validateEnv({})).not.toThrow();
+  });
+
+  it('rejects a SEARCH_CONTAINS_ENABLED typo instead of silently leaving contains search off', () => {
+    expect(() => validateEnv({ SEARCH_CONTAINS_ENABLED: 'yes' })).toThrow(/SEARCH_CONTAINS_ENABLED/);
+    expect(() => validateEnv({ SEARCH_CONTAINS_ENABLED: 'true' })).not.toThrow();
+    expect(() => validateEnv({ SEARCH_CONTAINS_ENABLED: '' })).not.toThrow();
   });
 
   it('rejects a LOG_LEVEL misspelling instead of silently logging at info', () => {
@@ -436,6 +544,29 @@ describe('validateEnv', () => {
     );
   });
 
+  // The bundled PostgreSQL container runs without TLS: a built-in database with DATABASE_SSL=true would retry its
+  // connection until the boot gives up, so the boot refuses it at once and names the key.
+  describe('DATABASE_SSL with the built-in PostgreSQL container', () => {
+    const builtIn = {
+      DATABASE_TYPE: 'postgres',
+      POSTGRES_BUILTIN: 'true',
+      DATABASE_HOST: 'postgres',
+      DATABASE_USERNAME: 'openwa',
+      DATABASE_PASSWORD: 'openwa',
+    };
+    it.each(['postgres', 'Postgres', 'postgres.', 'openwa-postgres'])('refuses it beside the host %j', host => {
+      expect(() => validateEnv({ ...builtIn, DATABASE_HOST: host, DATABASE_SSL: 'true' })).toThrow(
+        /DATABASE_SSL=true .*built-in PostgreSQL container/,
+      );
+    });
+    it('accepts it off, and on for another host or without the built-in flag', () => {
+      expect(() => validateEnv({ ...builtIn, DATABASE_SSL: 'false' })).not.toThrow();
+      expect(() => validateEnv({ ...builtIn, DATABASE_HOST: 'db.ext.example', DATABASE_SSL: 'true' })).not.toThrow();
+      // A server of its own named postgres (a Kubernetes Service, a compose service with TLS set up) may serve TLS.
+      expect(() => validateEnv({ ...builtIn, POSTGRES_BUILTIN: 'false', DATABASE_SSL: 'true' })).not.toThrow();
+    });
+  });
+
   it('rejects DATABASE_SYNCHRONIZE=true with DATABASE_TYPE=postgres (drops body_ts → /search 501)', () => {
     // The Postgres data connection hardcodes migrationsRun=true; an opted-in synchronize=true makes
     // TypeORM re-sync from entities on every boot, dropping the migration-created `body_ts` generated
@@ -518,6 +649,50 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ NODE_URL: 'https://node-a.internal' })).not.toThrow();
   });
 
+  // Without a scheme the S3 client throws "Invalid URL" on every call and media quietly lands on local disk. That
+  // deployment runs today, so the boot reports the endpoint instead of refusing it (validateEnv never throws for
+  // it); the Infrastructure save is what refuses.
+  describe('S3_ENDPOINT', () => {
+    const s3 = (S3_ENDPOINT: string | undefined, STORAGE_TYPE = 's3') => ({ STORAGE_TYPE, S3_ENDPOINT });
+
+    it.each(['minio:9000', '127.0.0.1:9000', 'localhost:9000', 'minio', 'ftp://minio:9000'])(
+      'reports %s while S3 is the selected storage, and still lets validateEnv pass',
+      endpoint => {
+        expect(s3EndpointError(s3(endpoint))).toMatch(/^S3_ENDPOINT must be an absolute http\(s\) URL/);
+        expect(() => validateEnv(s3(endpoint))).not.toThrow();
+      },
+    );
+
+    it('says where to fix it', () => {
+      expect(s3EndpointError(s3('minio:9000'))).toMatch(
+        /environment, \.\/\.env or data\/\.env\.generated, or on the Infrastructure page/,
+      );
+    });
+
+    it('does not echo the value, which may carry credentials', () => {
+      const message = s3EndpointError(s3('AKIAKEY:hunter2@s3host:9000'));
+      expect(message).toMatch(/S3_ENDPOINT/);
+      expect(message).not.toMatch(/hunter2|AKIAKEY|s3host/);
+    });
+
+    it.each([
+      'http://minio:9000',
+      'https://s3.example.com',
+      'https://gateway.example.com/s3/',
+      ' http://minio:9000 ',
+      'HTTP://minio:9000',
+    ])('accepts %s', endpoint => {
+      expect(s3EndpointError(s3(endpoint))).toBeNull();
+    });
+
+    it('leaves an unset or blank endpoint alone, and a stale one while storage is local', () => {
+      expect(s3EndpointError(s3(undefined))).toBeNull();
+      expect(s3EndpointError(s3('  '))).toBeNull();
+      expect(s3EndpointError(s3('minio:9000', 'local'))).toBeNull();
+      expect(s3EndpointError({ S3_ENDPOINT: 'minio:9000' })).toBeNull();
+    });
+  });
+
   it('rejects a non-positive media-conversion knob instead of silently using the default', () => {
     expect(() => validateEnv({ MEDIA_CONVERSION_CONCURRENCY: '0' })).toThrow(/positive integer/);
     expect(() => validateEnv({ MEDIA_CONVERSION_TIMEOUT_MS: 'abc' })).toThrow(/positive integer/);
@@ -535,15 +710,123 @@ describe('validateEnv', () => {
     'S3_REPROBE_INTERVAL_MS',
     'STORAGE_EXPORT_TTL_MS',
     'STORAGE_EXPORT_SWEEP_MAX_AGE_MS',
+    'WEBHOOK_DEGRADED_SESSION_CONCURRENCY',
   ])('rejects a unit-suffixed or non-positive %s and accepts a plain count', key => {
     expect(() => validateEnv({ [key]: '1h' })).toThrow(new RegExp(`${key} must be a positive integer`));
     expect(() => validateEnv({ [key]: '0' })).toThrow(new RegExp(`${key} must be a positive integer`));
     expect(() => validateEnv({ [key]: '3600000' })).not.toThrow();
   });
 
+  // Each read fell back to the default on 0 or garbage, or passed a negative or fractional value on.
+  it.each(['SEARCH_LIMIT_MAX', 'INGRESS_MAX_ATTEMPTS', 'WEBHOOK_WORKER_CONCURRENCY', 'INGRESS_WORKER_CONCURRENCY'])(
+    'rejects a non-positive or non-integer %s and accepts a plain count',
+    key => {
+      for (const bad of ['0', '-5', '2.5', 'abc', '5x']) {
+        expect(() => validateEnv({ [key]: bad })).toThrow(new RegExp(`${key} must be a positive integer`));
+      }
+      expect(() => validateEnv({ [key]: '7' })).not.toThrow();
+      expect(() => validateEnv({ [key]: '' })).not.toThrow();
+      expect(() => validateEnv({ [key]: '  ' })).not.toThrow();
+    },
+  );
+
+  // The prefix is joined to the queue name with a colon in every Redis key.
+  it('accepts a plain QUEUE_PREFIX, or none, and rejects one that would build ambiguous keys', () => {
+    for (const ok of ['bull', 'openwa-staging', 'prod_2.eu', 'a', '0', '', '  ']) {
+      expect(() => validateEnv({ QUEUE_PREFIX: ok })).not.toThrow();
+    }
+    for (const bad of ['a:b', 'has space', '-lead', '.lead', 'a/b', 'x'.repeat(65)]) {
+      expect(() => validateEnv({ QUEUE_PREFIX: bad })).toThrow(/QUEUE_PREFIX must be 1 to 64/);
+    }
+    expect(() => validateEnv({ QUEUE_PREFIX: 'x'.repeat(64) })).not.toThrow();
+  });
+
+  // Read as an exact 'true'/'false' override; anything else falls back to the NODE_ENV default, so
+  // CSP_UPGRADE_INSECURE_REQUESTS=False kept the blank-dashboard trap on in production.
+  it.each([
+    'CSP_UPGRADE_INSECURE_REQUESTS',
+    'ENABLE_SWAGGER',
+    'VALIDATION_ERROR_DETAIL',
+    'PLUGIN_INSTALL_REQUIRE_PIN',
+    'WEBHOOK_SSRF_REDIRECTS',
+  ])('accepts only an exact true or false for %s', key => {
+    for (const bad of ['False', 'TRUE', '0', 'false\r']) {
+      expect(() => validateEnv({ [key]: bad })).toThrow(new RegExp(`${key} must be "true" or "false"`));
+    }
+    for (const ok of ['true', 'false', '']) {
+      expect(() => validateEnv({ [key]: ok })).not.toThrow();
+    }
+  });
+
+  it('accepts only an exact true or false for REDIS_TLS', () => {
+    expect(() => validateEnv({ REDIS_TLS: 'yes' })).toThrow(/REDIS_TLS must be "true" or "false"/);
+    expect(() => validateEnv({ REDIS_TLS: 'true ' })).toThrow(/REDIS_TLS/);
+    expect(() => validateEnv({ REDIS_TLS: 'true' })).not.toThrow();
+    expect(() => validateEnv({ REDIS_TLS: '' })).not.toThrow();
+  });
+
+  // BAILEYS_GROUP_METADATA_CACHE_TTL_MS: 0 switches the cache off, and the reader falls back to five minutes
+  // on `5m`, so only boot validation tells the operator the value was refused.
+  it.each(['INGRESS_RETRY_DELAY_MS', 'REDIS_CACHE_DB', 'BAILEYS_GROUP_METADATA_CACHE_TTL_MS'])(
+    'rejects a negative or non-integer %s and keeps 0',
+    key => {
+      for (const bad of ['-1', '1.5', 'abc', '5m']) {
+        expect(() => validateEnv({ [key]: bad })).toThrow(new RegExp(`${key} must be a non-negative integer`));
+      }
+      expect(() => validateEnv({ [key]: '0' })).not.toThrow();
+      expect(() => validateEnv({ [key]: '300000' })).not.toThrow();
+      expect(() => validateEnv({ [key]: '' })).not.toThrow();
+    },
+  );
+
   it('rejects a unit-suffixed CHAT_MEDIA_ARCHIVE_TTL_DAYS but keeps 0 (keep forever)', () => {
     expect(() => validateEnv({ CHAT_MEDIA_ARCHIVE_TTL_DAYS: '30d' })).toThrow(/CHAT_MEDIA_ARCHIVE_TTL_DAYS/);
     expect(() => validateEnv({ CHAT_MEDIA_ARCHIVE_TTL_DAYS: '0' })).not.toThrow();
+  });
+
+  // parseInt reads a unit-suffixed value as its leading digits: `5mb` became a 5-byte plugin download cap.
+  it.each([
+    ['PLUGIN_DOWNLOAD_MAX_BYTES', '5mb'],
+    ['PLUGIN_STORAGE_MAX_BYTES', '50mb'],
+    ['PLUGIN_CAP_TIMEOUT_MS', '30s'],
+    ['TEMPLATE_RENDER_MAX_CHARS', '64k'],
+    ['STORAGE_IMPORT_MAX_BYTES', '200mb'],
+    ['STORAGE_IMPORT_MAX_ENTRIES', '1e5'],
+    ['STORAGE_IMPORT_MAX_TOTAL_BYTES', '10gb'],
+    ['BAILEYS_MESSAGE_STORE_LIMIT', '5k'],
+  ])('rejects a unit-suffixed or zero %s', (key, bad) => {
+    expect(() => validateEnv({ [key]: bad })).toThrow(new RegExp(`${key} must be a positive integer`));
+    expect(() => validateEnv({ [key]: '0' })).toThrow(new RegExp(`${key} must be a positive integer`));
+    expect(() => validateEnv({ [key]: '1000' })).not.toThrow();
+  });
+
+  it('rejects a unit-suffixed SHUTDOWN_DELAY_MS but keeps 0 (no drain)', () => {
+    expect(() => validateEnv({ SHUTDOWN_DELAY_MS: '3s' })).toThrow(/SHUTDOWN_DELAY_MS must be a non-negative integer/);
+    expect(() => validateEnv({ SHUTDOWN_DELAY_MS: '0' })).not.toThrow();
+  });
+
+  it('rejects a malformed WEBHOOK_SHUTDOWN_DRAIN_MS but keeps 0 (no wait), like the other shutdown knobs', () => {
+    // A malformed value was silently replaced by 5000, which also sets the force-exit budget, so a typo
+    // such as `30s` quietly cut the drain the operator asked for.
+    for (const bad of ['30s', '-5', 'abc', '1.5']) {
+      expect(() => validateEnv({ WEBHOOK_SHUTDOWN_DRAIN_MS: bad })).toThrow(
+        /WEBHOOK_SHUTDOWN_DRAIN_MS must be a non-negative integer/,
+      );
+    }
+    expect(() => validateEnv({ WEBHOOK_SHUTDOWN_DRAIN_MS: '0' })).not.toThrow();
+    expect(() => validateEnv({ WEBHOOK_SHUTDOWN_DRAIN_MS: '12000' })).not.toThrow();
+  });
+
+  it.each([
+    'WEBHOOK_FAILURE_RETENTION_DAYS',
+    'WEBHOOK_OUTBOX_RETENTION_DAYS',
+    'INGRESS_RETENTION_DAYS',
+    'INGRESS_DEDUP_RETENTION_DAYS',
+  ])('rejects a non-integer %s and keeps 0 and negatives', key => {
+    expect(() => validateEnv({ [key]: 'ninety' })).toThrow(new RegExp(`${key} must be an integer`));
+    expect(() => validateEnv({ [key]: '30d' })).toThrow(new RegExp(`${key} must be an integer`));
+    expect(() => validateEnv({ [key]: '0' })).not.toThrow();
+    expect(() => validateEnv({ [key]: '-1' })).not.toThrow();
   });
 
   // Node fires a timer delay above 2^31-1 ms after 1 ms, so these would spin instead of waiting.
@@ -556,8 +839,330 @@ describe('validateEnv', () => {
     'MESSAGE_REAPER_INTERVAL_MS',
     'WEBHOOK_RECONCILE_INTERVAL_MS',
     'INGRESS_RECONCILE_INTERVAL_MS',
+    'SESSION_TAKEOVER_SWEEP_MS',
+    'SESSION_PROXY_TIMEOUT_MS',
+    'MEDIA_DOWNLOAD_TIMEOUT_MS',
+    'WEBHOOK_TIMEOUT',
+    'RATE_LIMIT_SHORT_TTL',
+    'RATE_LIMIT_MEDIUM_TTL',
+    'RATE_LIMIT_LONG_TTL',
+    'INGRESS_INSTANCE_TTL',
   ])('rejects a %s above the Node timer ceiling', key => {
     expect(() => validateEnv({ [key]: '2147483648' })).toThrow(new RegExp(`${key} must not exceed 2147483647 ms`));
     expect(() => validateEnv({ [key]: '2147483647' })).not.toThrow();
+  });
+
+  // 0 disables each sweep; a negative value used to boot clean and keep the sweep running.
+  it.each(['MESSAGE_REAPER_INTERVAL_MS', 'WEBHOOK_RECONCILE_INTERVAL_MS', 'INGRESS_RECONCILE_INTERVAL_MS'])(
+    'rejects a negative %s and keeps 0 as the off switch',
+    key => {
+      expect(() => validateEnv({ [key]: '-1' })).toThrow(new RegExp(`${key} must be a non-negative integer`));
+      expect(() => validateEnv({ [key]: '0' })).not.toThrow();
+    },
+  );
+
+  // A huge grace builds a cutoff whose year SQLite binds in wrapped form, matching fresh rows.
+  it.each(['MESSAGE_REAPER_GRACE_MS', 'WEBHOOK_RECONCILE_GRACE_MS', 'INGRESS_RECONCILE_GRACE_MS'])(
+    'rejects a malformed or oversized %s',
+    key => {
+      expect(() => validateEnv({ [key]: '1h' })).toThrow(new RegExp(`${key} must be a non-negative integer`));
+      expect(() => validateEnv({ [key]: '-1' })).toThrow(new RegExp(`${key} must be a non-negative integer`));
+      expect(() => validateEnv({ [key]: '999999999999999' })).toThrow(
+        new RegExp(`${key} must be at most 3153600000000`),
+      );
+      expect(() => validateEnv({ [key]: '3153600000000' })).not.toThrow();
+      expect(() => validateEnv({ [key]: '0' })).not.toThrow();
+    },
+  );
+
+  it('rejects a non-positive or overflowing SSRF_DNS_TIMEOUT_MS', () => {
+    expect(() => validateEnv({ SSRF_DNS_TIMEOUT_MS: '0' })).toThrow(/SSRF_DNS_TIMEOUT_MS must be a positive integer/);
+    expect(() => validateEnv({ SSRF_DNS_TIMEOUT_MS: '10s' })).toThrow(/SSRF_DNS_TIMEOUT_MS must be a positive integer/);
+    expect(() => validateEnv({ SSRF_DNS_TIMEOUT_MS: '2147483648' })).toThrow(
+      /SSRF_DNS_TIMEOUT_MS must not exceed 2147483647 ms/,
+    );
+    expect(() => validateEnv({ SSRF_DNS_TIMEOUT_MS: '2147483647' })).not.toThrow();
+  });
+
+  // pg arms these with setTimeout and sends statement_timeout to a server capped at INT_MAX; 0 still disables.
+  it.each(['DATABASE_CONNECTION_TIMEOUT_MS', 'DATABASE_IDLE_TIMEOUT_MS', 'DATABASE_STATEMENT_TIMEOUT_MS'])(
+    'rejects a %s above 2147483647 ms and keeps 0',
+    key => {
+      expect(() => validateEnv({ [key]: '99999999999' })).toThrow(new RegExp(`${key} must not exceed 2147483647 ms`));
+      expect(() => validateEnv({ [key]: '2147483647' })).not.toThrow();
+      expect(() => validateEnv({ [key]: '0' })).not.toThrow();
+    },
+  );
+
+  it('rejects a SESSION_LEASE_HEARTBEAT_MS above the Node timer ceiling even inside a longer lease', () => {
+    const lease = { SESSION_LEASE_TTL_MS: '5000000000' };
+    expect(() => validateEnv({ ...lease, SESSION_LEASE_HEARTBEAT_MS: '2147483648' })).toThrow(
+      /SESSION_LEASE_HEARTBEAT_MS must not exceed 2147483647 ms/,
+    );
+    expect(() => validateEnv({ ...lease, SESSION_LEASE_HEARTBEAT_MS: '2147483647' })).not.toThrow();
+  });
+
+  // Send verbs arm four times this budget, so its ceiling is a quarter of the timer ceiling.
+  it('rejects a PLUGIN_CAP_TIMEOUT_MS whose send-verb budget overflows the Node timer ceiling', () => {
+    expect(() => validateEnv({ PLUGIN_CAP_TIMEOUT_MS: '536870912' })).toThrow(
+      /PLUGIN_CAP_TIMEOUT_MS must not exceed 536870911 ms/,
+    );
+    expect(() => validateEnv({ PLUGIN_CAP_TIMEOUT_MS: '536870911' })).not.toThrow();
+  });
+
+  // A direct (queue-off) delivery doubles the delay on each retry, up to 2^3 for the maximum retryCount of 5.
+  it('rejects a WEBHOOK_RETRY_DELAY whose last direct-delivery backoff overflows the Node timer ceiling', () => {
+    expect(() => validateEnv({ WEBHOOK_RETRY_DELAY: '268435456' })).toThrow(
+      /WEBHOOK_RETRY_DELAY must not exceed 268435455 ms/,
+    );
+    expect(() => validateEnv({ WEBHOOK_RETRY_DELAY: '268435455' })).not.toThrow();
+  });
+});
+
+// The bundled Redis container runs a plaintext listener with only its default user. A connection that
+// asks for TLS, or authenticates as a named user, fails on every attempt, as the bundled PostgreSQL does
+// with DATABASE_SSL=true.
+describe('validateEnv built-in Redis connection settings', () => {
+  const builtin = { REDIS_ENABLED: 'true', REDIS_BUILTIN: 'true', REDIS_HOST: 'redis' };
+
+  describe('REDIS_TLS', () => {
+    it.each(['redis', 'REDIS.', 'openwa-redis'])('rejects TLS against the bundled host %s', host => {
+      expect(() => validateEnv({ ...builtin, REDIS_HOST: host, REDIS_TLS: 'true' })).toThrow(/REDIS_TLS/);
+    });
+
+    it.each(['QUEUE_ENABLED', 'CACHE_ENABLED'])('rejects it when only %s uses Redis', consumer => {
+      expect(() => validateEnv({ ...builtin, REDIS_ENABLED: 'false', [consumer]: 'true', REDIS_TLS: 'true' })).toThrow(
+        /REDIS_TLS/,
+      );
+    });
+
+    it('says where to fix it and names the external Redis way out', () => {
+      const message = () => {
+        try {
+          validateEnv({ ...builtin, REDIS_TLS: 'true' });
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return '';
+      };
+      expect(message()).toMatch(/set REDIS_TLS=false in the environment, \.\/\.env or data\/\.env\.generated/);
+      expect(message()).toMatch(
+        /use an external Redis \(REDIS_BUILTIN=false with its REDIS_HOST, also on the Infrastructure page\)/,
+      );
+    });
+
+    it('keeps TLS to an external host, and accepts plaintext or a Redis nothing uses', () => {
+      expect(() => validateEnv({ ...builtin, REDIS_HOST: 'cache.example.com', REDIS_TLS: 'true' })).not.toThrow();
+      expect(() => validateEnv({ ...builtin, REDIS_TLS: 'false' })).not.toThrow();
+      expect(() => validateEnv({ ...builtin, REDIS_ENABLED: 'false', REDIS_TLS: 'true' })).not.toThrow();
+      expect(() => validateEnv({ ...builtin, REDIS_BUILTIN: 'false', REDIS_TLS: 'true' })).not.toThrow();
+    });
+  });
+
+  describe('REDIS_USERNAME', () => {
+    it.each(['REDIS_ENABLED', 'QUEUE_ENABLED', 'CACHE_ENABLED'])('rejects a named user for %s', consumer => {
+      expect(() =>
+        validateEnv({ ...builtin, REDIS_ENABLED: 'false', [consumer]: 'true', REDIS_USERNAME: 'worker' }),
+      ).toThrow(/REDIS_USERNAME/);
+    });
+
+    // The username is passed to the server as written, so only the exact word `default` names the default user.
+    it.each(['DEFAULT', 'default ', ' '])('does not normalize the user name %j', username => {
+      expect(() => validateEnv({ ...builtin, REDIS_USERNAME: username })).toThrow(/REDIS_USERNAME/);
+    });
+
+    it.each([undefined, '', 'default'])('accepts the default user as %j', username => {
+      expect(() => validateEnv({ ...builtin, REDIS_USERNAME: username })).not.toThrow();
+    });
+
+    it('says where to fix it and names the external Redis way out', () => {
+      expect(() => validateEnv({ ...builtin, REDIS_USERNAME: 'worker' })).toThrow(
+        /remove the named username in the environment, \.\/\.env or data\/\.env\.generated, or use an external Redis \(REDIS_BUILTIN=false with its REDIS_HOST, also on the Infrastructure page\)/,
+      );
+    });
+
+    it('keeps a named user for an external host, and accepts one when Redis is not the bundled one in use', () => {
+      expect(() =>
+        validateEnv({ ...builtin, REDIS_HOST: 'cache.example.com', REDIS_USERNAME: 'worker' }),
+      ).not.toThrow();
+      expect(() => validateEnv({ ...builtin, REDIS_BUILTIN: 'false', REDIS_USERNAME: 'worker' })).not.toThrow();
+      expect(() => validateEnv({ ...builtin, REDIS_ENABLED: 'false', REDIS_USERNAME: 'worker' })).not.toThrow();
+    });
+  });
+});
+
+describe('validateEnv SQLITE_JOURNAL_MODE', () => {
+  it.each([undefined, '', '   ', 'WAL', 'DELETE'])('accepts SQLITE_JOURNAL_MODE=%j', value => {
+    expect(() => validateEnv({ SQLITE_JOURNAL_MODE: value })).not.toThrow();
+  });
+
+  it.each(['wal', 'delete', 'TRUNCATE', 'MEMORY', 'OFF', ' WAL '])('rejects invalid SQLITE_JOURNAL_MODE=%j', value => {
+    expect(() => validateEnv({ SQLITE_JOURNAL_MODE: value })).toThrow(
+      /SQLITE_JOURNAL_MODE must be one of "WAL", "DELETE"/,
+    );
+  });
+});
+
+describe('validateEnv DOCKER_ALLOW_LOCAL_SOCKET', () => {
+  it.each([undefined, '', '   ', 'true', 'false'])('accepts DOCKER_ALLOW_LOCAL_SOCKET=%j', value => {
+    expect(() => validateEnv({ DOCKER_ALLOW_LOCAL_SOCKET: value })).not.toThrow();
+  });
+
+  it.each(['1', 'yes', 'TRUE', ' true '])('rejects invalid DOCKER_ALLOW_LOCAL_SOCKET=%j', value => {
+    expect(() => validateEnv({ DOCKER_ALLOW_LOCAL_SOCKET: value })).toThrow(
+      /DOCKER_ALLOW_LOCAL_SOCKET must be "true" or "false"/,
+    );
+  });
+});
+
+describe('validateEnv PUPPETEER_ARGS allowlist', () => {
+  it.each([
+    undefined,
+    '',
+    '   ',
+    '--no-sandbox,--disable-setuid-sandbox,--disable-dev-shm-usage,--disable-gpu',
+    '--no-sandbox --disable-software-rasterizer --disable-extensions --no-first-run --no-zygote --mute-audio --hide-scrollbars --headless',
+    '--lang=en-US --window-size=1280,720 --disable-features=IsolateOrigins,site-per-process --enable-features=NetworkService --disable-blink-features=AutomationControlled --headless=new --use-gl=swiftshader --force-color-profile=srgb --font-render-hinting=none',
+  ])('accepts safe PUPPETEER_ARGS=%j', value => {
+    expect(() => validateEnv({ PUPPETEER_ARGS: value })).not.toThrow();
+  });
+
+  it.each([
+    '--gpu-launcher=/bin/sh',
+    '--utility-cmd-prefix=sh',
+    '--renderer-cmd-prefix=sh',
+    '--browser-subprocess-path=/bin/sh',
+    '--load-extension=/tmp/ext',
+    '--disable-extensions-except=/tmp/ext',
+    '--remote-debugging-port=9222',
+    '--remote-debugging-address=0.0.0.0',
+    '--user-data-dir=/tmp/profile',
+    '--disk-cache-dir=/tmp/cache',
+    '--proxy-server=http://evil:8080',
+    '--proxy-pac-url=http://evil/pac',
+    '--disable-web-security',
+    '--ignore-certificate-errors',
+    '--js-flags=--expose-gc',
+    '--no-sandbox https://evil.example',
+    '--lang=en;id',
+    '--window-size=0,720',
+    '--headless=invalid',
+    '--no-sandbox\n--disable-gpu',
+  ])('rejects disallowed PUPPETEER_ARGS=%j', value => {
+    expect(() => validateEnv({ PUPPETEER_ARGS: value })).toThrow(/PUPPETEER_ARGS/);
+  });
+});
+
+describe('validateEnv WWEBJS_WEB_VERSION integrity policy', () => {
+  const VALID_SHA = 'a'.repeat(64);
+  const VALID_UPPER_SHA = 'ABCDEF0123456789'.repeat(4);
+
+  it.each([undefined, '', '   ', 'off', 'OFF'])('accepts default/native WWEBJS_WEB_VERSION=%j', value => {
+    expect(() => validateEnv({ WWEBJS_WEB_VERSION: value })).not.toThrow();
+  });
+
+  it.each(['1', 'yes', 'TRUE', ' true '])('rejects invalid WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=%j', value => {
+    expect(() => validateEnv({ WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED: value })).toThrow(
+      /WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED must be "true" or "false"/,
+    );
+  });
+
+  it.each(['auto', 'AUTO', 'latest', 'LATEST'])(
+    'rejects WWEBJS_WEB_VERSION=%j without WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=true',
+    value => {
+      expect(() => validateEnv({ WWEBJS_WEB_VERSION: value })).toThrow(/WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=true/);
+      expect(() => validateEnv({ WWEBJS_WEB_VERSION: value, WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED: 'false' })).toThrow(
+        /WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=true/,
+      );
+      expect(() =>
+        validateEnv({ WWEBJS_WEB_VERSION: value, WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED: 'true' }),
+      ).not.toThrow();
+    },
+  );
+
+  it('requires WWEBJS_WEB_VERSION_SHA256 or WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=true for an exact pinned build', () => {
+    expect(() => validateEnv({ WWEBJS_WEB_VERSION: '2.3000.1234-alpha' })).toThrow(/WWEBJS_WEB_VERSION_SHA256/);
+    expect(() =>
+      validateEnv({ WWEBJS_WEB_VERSION: '2.3000.1234-alpha', WWEBJS_WEB_VERSION_SHA256: VALID_SHA }),
+    ).not.toThrow();
+    expect(() =>
+      validateEnv({ WWEBJS_WEB_VERSION: '2.3000.1234-alpha', WWEBJS_WEB_VERSION_SHA256: VALID_UPPER_SHA }),
+    ).not.toThrow();
+    expect(() =>
+      validateEnv({ WWEBJS_WEB_VERSION: '2.3000.1234-alpha', WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED: 'true' }),
+    ).not.toThrow();
+  });
+
+  it.each(['abc', 'g'.repeat(64), 'a'.repeat(63), 'a'.repeat(65)])(
+    'rejects malformed WWEBJS_WEB_VERSION_SHA256=%j',
+    badSha => {
+      expect(() => validateEnv({ WWEBJS_WEB_VERSION: '2.3000.1234-alpha', WWEBJS_WEB_VERSION_SHA256: badSha })).toThrow(
+        /WWEBJS_WEB_VERSION_SHA256/,
+      );
+    },
+  );
+
+  it.each([undefined, '', 'off', 'auto', 'latest'])(
+    'rejects WWEBJS_WEB_VERSION_SHA256 when WWEBJS_WEB_VERSION=%j is not an exact build',
+    version => {
+      expect(() =>
+        validateEnv({
+          WWEBJS_WEB_VERSION: version,
+          WWEBJS_WEB_VERSION_SHA256: VALID_SHA,
+          WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED: 'true',
+        }),
+      ).toThrow(/WWEBJS_WEB_VERSION_SHA256/);
+    },
+  );
+});
+
+describe('validateEnv pre-egress hook and browser session knobs', () => {
+  it.each(['HOOK_PRE_EGRESS_FAIL_CLOSED', 'DASHBOARD_SESSION_COOKIE_SECURE'])(
+    'accepts unset, blank, "true", and "false" for %s and rejects invalid boolean spellings',
+    key => {
+      for (const ok of [undefined, '', '   ', 'true', 'false']) {
+        expect(() => validateEnv({ [key]: ok })).not.toThrow();
+      }
+      for (const bad of ['1', '0', 'yes', 'TRUE', 'False', ' true ']) {
+        expect(() => validateEnv({ [key]: bad })).toThrow(new RegExp(`${key} must be "true" or "false"`));
+      }
+    },
+  );
+
+  it('validates DASHBOARD_SESSION_TTL_MS as a positive integer within browser session bounds', () => {
+    for (const ok of [undefined, '', '   ', '300000', '43200000', '2592000000']) {
+      expect(() => validateEnv({ DASHBOARD_SESSION_TTL_MS: ok })).not.toThrow();
+    }
+    for (const badInt of ['0', '-1', '12h', 'abc', '43200000.5']) {
+      expect(() => validateEnv({ DASHBOARD_SESSION_TTL_MS: badInt })).toThrow(
+        /DASHBOARD_SESSION_TTL_MS must be a positive integer/,
+      );
+    }
+    for (const outOfRange of ['299999', '1000', '2592000001', '99999999999']) {
+      expect(() => validateEnv({ DASHBOARD_SESSION_TTL_MS: outOfRange })).toThrow(
+        /DASHBOARD_SESSION_TTL_MS must be between 300000 and 2592000000 ms/,
+      );
+    }
+  });
+
+  it('validates SESSION_PROXY_SECRET as optional and rejects whitespace-only or trivially short values', () => {
+    for (const ok of [undefined, '', '0123456789abcdef', 'a-strong-shared-secret-value-for-peers']) {
+      expect(() => validateEnv({ SESSION_PROXY_SECRET: ok })).not.toThrow();
+    }
+
+    for (const blank of [' ', '   ', '\t\n']) {
+      expect(() => validateEnv({ SESSION_PROXY_SECRET: blank })).toThrow(/SESSION_PROXY_SECRET/);
+    }
+
+    for (const tooShort of ['short', '123456789012345', '   123456789012345   ']) {
+      expect(() => validateEnv({ SESSION_PROXY_SECRET: tooShort })).toThrow(
+        /SESSION_PROXY_SECRET must be at least 16 characters/,
+      );
+      expect(() => validateEnv({ SESSION_PROXY_SECRET: tooShort })).not.toThrow(tooShort.trim());
+    }
+
+    expect(() => validateEnv({ SESSION_PROXY_SECRET: 1234567890123456 })).toThrow(
+      /SESSION_PROXY_SECRET must be a string/,
+    );
   });
 });

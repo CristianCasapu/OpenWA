@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   OpenWAClient,
+  buildUrl,
   OpenWAApiError,
   OpenWAAuthError,
   OpenWAForbiddenError,
@@ -12,7 +13,7 @@ import {
   OpenWATimeoutError,
 } from '../src';
 import type { FetchLike } from '../src';
-import { MockTransport } from './helpers';
+import { MockTransport, type MockResponseSpec } from './helpers';
 
 function client(transport: MockTransport): OpenWAClient {
   return new OpenWAClient({
@@ -23,6 +24,24 @@ function client(transport: MockTransport): OpenWAClient {
 }
 
 describe('OpenWAClient', () => {
+  // A client that is logged, inspected or captured by an error tracker while a call is debugged must not
+  // write its bearer-equivalent key out.
+  it('does not show the API key when the client is printed or serialized', () => {
+    const secret = 'owa_k1_do_not_print';
+    const printed = new OpenWAClient({ baseUrl: 'http://localhost:2785', apiKey: secret });
+
+    // What a logger, util.inspect and an error tracker walk is the enumerable own properties.
+    const seen = new Set<unknown>();
+    const reachable = (value: unknown): boolean => {
+      if (typeof value === 'string') return value.includes(secret);
+      if (typeof value !== 'object' || value === null || seen.has(value)) return false;
+      seen.add(value);
+      return Object.values(value).some(reachable);
+    };
+    expect(reachable(printed)).toBe(false);
+    expect(Object.getOwnPropertyDescriptor(printed, 'config')?.enumerable).toBe(false);
+  });
+
   it('requires baseUrl and apiKey', () => {
     expect(() => new OpenWAClient({ baseUrl: '', apiKey: 'x' })).toThrow();
     expect(() => new OpenWAClient({ baseUrl: 'http://x', apiKey: '' })).toThrow();
@@ -40,6 +59,15 @@ describe('OpenWAClient', () => {
     const c = new OpenWAClient({ baseUrl: 'http://localhost:2785/', apiKey: 'k', fetch: t.asFetch() });
     await c.sessions.list();
     expect(t.lastCall!.url).toBe('http://localhost:2785/api/sessions');
+  });
+
+  it('keeps a base URL path prefix on typed and raw calls', async () => {
+    // Behind a reverse proxy at /openwa/, losing the prefix would send every call to a route that 404s.
+    const t = new MockTransport().on('GET', '/openwa/', { body: [] });
+    const c = new OpenWAClient({ baseUrl: 'http://h/openwa/', apiKey: 'k', fetch: t.asFetch() });
+    await c.sessions.list();
+    await c.request({ method: 'GET', path: '//api/x', query: { limit: 5 } });
+    expect(t.calls.map(call => call.url)).toEqual(['http://h/openwa/api/sessions', 'http://h/openwa//api/x?limit=5']);
   });
 
   it('does not auto-follow redirects (passes redirect: manual to fetch)', async () => {
@@ -84,12 +112,186 @@ describe('OpenWAClient', () => {
     expect(t2.lastCall!.url).toContain('weird%2Fid%23x'); // path-breaking chars encoded
   });
 
+  it('refuses an empty or dot id instead of letting fetch collapse the path to the parent resource', async () => {
+    const t = new MockTransport().passthrough({ status: 204 });
+    const c = client(t);
+    await expect(c.webhooks.delete('s1', '..')).rejects.toThrow(TypeError);
+    await expect(c.contacts.delete('s1', '.')).rejects.toThrow(TypeError);
+    await expect(c.templates.delete('s1', '')).rejects.toThrow(TypeError);
+    await expect(c.request({ method: 'DELETE', path: '/api/sessions/s1/labels/%2E%2e' })).rejects.toThrow(TypeError);
+    // The URL parser also reads `\` as `/`, drops tab and newline, and trims trailing controls and spaces.
+    for (const tail of ['labels\\..', 'labels/\t..', 'labels/.\n.', 'labels/.. ']) {
+      const path = `/api/sessions/s1/${tail}`;
+      await expect(c.request({ method: 'DELETE', path })).rejects.toThrow(TypeError);
+    }
+    expect(t.calls).toHaveLength(0);
+
+    // Dots inside an id, and a dot-only query value, are not path segments and still go out.
+    await c.webhooks.delete('s1', '628123@c.us');
+    expect(t.lastCall!.url).toBe('http://localhost:2785/api/sessions/s1/webhooks/628123@c.us');
+    await c.request({ method: 'GET', path: '/api/sessions/s1/labels/a.b?x=/..' });
+    expect(t.calls).toHaveLength(2);
+  });
+
+  it('refuses a dot part inside an id, which a proxy decoding %2F would resolve', async () => {
+    // Sent as one encoded segment ("..%2Fx"), such an id reaches another route behind a proxy that decodes
+    // %2F before it resolves dot segments (nginx with a URI on proxy_pass).
+    const t = new MockTransport().passthrough({ status: 204 });
+    const c = client(t);
+    await expect(c.templates.delete('S', '../../../sessions/V')).rejects.toThrow(TypeError);
+    await expect(c.webhooks.delete('s1', 'a/./b')).rejects.toThrow(TypeError);
+    const raw = { method: 'DELETE' as const, path: '/api/sessions/s1/contacts/..%2Fwebhooks%2Fw1' };
+    await expect(c.request(raw)).rejects.toThrow(TypeError);
+    expect(t.calls).toHaveLength(0);
+
+    // A slash inside an id with no dot part, as a caller-chosen batch or label id may hold, still goes out.
+    await c.webhooks.delete('s1', 'a/b');
+    await c.webhooks.delete('s1', 'v1.0/x');
+    expect(t.calls.map(call => call.url)).toEqual([
+      'http://localhost:2785/api/sessions/s1/webhooks/a%2Fb',
+      'http://localhost:2785/api/sessions/s1/webhooks/v1.0%2Fx',
+    ]);
+  });
+
+  it('refuses an id encodeURIComponent cannot encode as a rejection, not a synchronous throw', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: {} });
+    const c = client(t);
+    let pending: Promise<unknown> | undefined;
+    // A lone surrogate, as left by cutting a string inside an emoji.
+    expect(() => {
+      pending = c.contacts.get('s1', '\uD800');
+    }).not.toThrow();
+    await expect(pending).rejects.toThrow(TypeError);
+    expect(t.calls).toHaveLength(0);
+  });
+
+  it('encodes the sendMedia route segment, so it cannot add a query or fragment', async () => {
+    const t = new MockTransport().passthrough({ status: 201, body: { messageId: 'm', timestamp: 1 } });
+    await client(t).sendMedia('s1', 'send-image?x=1#f', { chatId: 'a@c.us', url: 'https://x.test/i.png' });
+    expect(t.lastCall!.url).toBe('http://localhost:2785/api/sessions/s1/messages/send-image%3Fx%3D1%23f');
+  });
+
+  it('refuses a raw path that does not begin with a slash, so the request never leaves the base host', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    const c = client(t);
+    for (const path of ['.example.net/api/sessions', '@example.net/x', 'api/sessions', '']) {
+      await expect(c.request({ method: 'GET', path })).rejects.toThrow(TypeError);
+      await expect(c.requestBytes({ method: 'GET', path })).rejects.toThrow(TypeError);
+    }
+    expect(t.calls).toHaveLength(0);
+  });
+
+  it('sends a raw path with a trailing slash, a double slash or only a slash as written', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    const c = client(t);
+    for (const path of ['/api/sessions/', '/api/sessions//x', '/']) {
+      await c.request({ method: 'GET', path });
+      expect(t.lastCall!.url).toBe(`http://localhost:2785${path}`);
+    }
+    await c.requestBytes({ method: 'GET', path: '/api/search/', query: { q: 'x' } });
+    expect(t.lastCall!.url).toBe('http://localhost:2785/api/search/?q=x');
+    // A space before an appended query is not trailing, so `.. ` is sent as `..%20`, not as a dot segment.
+    await c.request({ method: 'GET', path: '/api/labels/.. ', query: { q: 'x' } });
+    expect(t.calls).toHaveLength(5);
+  });
+
   it('serializes query params and skips null/undefined', async () => {
     const t = new MockTransport().on('GET', /\/messages/, { body: [] });
     await client(t).messages.list('s1', { chatId: 'a@c.us', from: undefined, limit: 10 });
     expect(t.lastCall!.url).toContain('chatId=a%40c.us');
     expect(t.lastCall!.url).toContain('limit=10');
     expect(t.lastCall!.url).not.toContain('from=');
+  });
+
+  it('appends query params to a query string already in the path', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    await client(t).request({ method: 'GET', path: '/api/sessions?limit=5', query: { name: 'x' } });
+    expect(t.lastCall!.url).toBe('http://localhost:2785/api/sessions?limit=5&name=x');
+  });
+
+  it('puts query params before the fragment of a raw path', async () => {
+    const cases: Array<[string, string]> = [
+      ['/api/sessions#tab', '/api/sessions?name=x#tab'],
+      ['/api/sessions?limit=5#tab', '/api/sessions?limit=5&name=x#tab'],
+      ['/api/sessions#tab?fake=1', '/api/sessions?name=x#tab?fake=1'],
+      ['/api/sessions#', '/api/sessions?name=x#'],
+    ];
+    for (const [path, expected] of cases) {
+      const t = new MockTransport().passthrough({ status: 200, body: [] });
+      await client(t).request({ method: 'GET', path, query: { name: 'x' } });
+      expect(t.lastCall!.url).toBe(`http://localhost:2785${expected}`);
+      expect(new URL(t.lastCall!.url).searchParams.get('name')).toBe('x');
+    }
+  });
+
+  // A URLSearchParams and a Map are objects too, so the raw request accepts them as a query. Their entries
+  // are not own properties; read as such, they sent the call unfiltered.
+  it('serializes a URLSearchParams query', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    await client(t).request({
+      method: 'GET',
+      path: '/api/sessions/s1/messages',
+      query: new URLSearchParams({ chatId: '628123@c.us', limit: '10' }),
+    });
+    expect(t.lastCall!.url).toBe('http://localhost:2785/api/sessions/s1/messages?chatId=628123%40c.us&limit=10');
+  });
+
+  it('sends every value of a repeated URLSearchParams key', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    const query = new URLSearchParams();
+    query.append('type', 'text');
+    query.append('type', 'image');
+    await client(t).request({ method: 'GET', path: '/api/sessions/s1/messages', query });
+    expect(t.lastCall!.url).toBe('http://localhost:2785/api/sessions/s1/messages?type=text&type=image');
+  });
+
+  it('serializes a Map query like the same plain object', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    const query = new Map<string, unknown>([
+      ['chatId', 'a@c.us'],
+      ['limit', 10],
+      ['from', undefined],
+      ['to', null],
+      ['fromMe', false],
+      ['types', ['text', 'image']],
+    ]);
+    const c = client(t);
+    await c.request({ method: 'GET', path: '/api/sessions/s1/messages', query });
+    await c.request({ method: 'GET', path: '/api/sessions/s1/messages', query: Object.fromEntries(query) });
+    expect(t.calls[0].url).toBe(
+      'http://localhost:2785/api/sessions/s1/messages?chatId=a%40c.us&limit=10&fromMe=false&types=text%2Cimage',
+    );
+    expect(t.calls[1].url).toBe(t.calls[0].url);
+  });
+
+  it('puts a URLSearchParams query after the query string of a raw path and before its fragment', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    await client(t).request({
+      method: 'GET',
+      path: '/api/sessions?limit=5#tab',
+      query: new URLSearchParams({ name: 'x' }),
+    });
+    expect(t.lastCall!.url).toBe('http://localhost:2785/api/sessions?limit=5&name=x#tab');
+  });
+
+  it('adds no query string for an empty URLSearchParams or Map', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    const c = client(t);
+    await c.request({ method: 'GET', path: '/api/sessions', query: new URLSearchParams() });
+    await c.request({ method: 'GET', path: '/api/sessions', query: new Map() });
+    expect(t.calls.map(call => call.url)).toEqual([
+      'http://localhost:2785/api/sessions',
+      'http://localhost:2785/api/sessions',
+    ]);
+  });
+
+  it('serializes a Map query for requestBytes and a URLSearchParams query for buildUrl', async () => {
+    const t = new MockTransport().passthrough({ status: 200, body: [] });
+    await client(t).requestBytes({ method: 'GET', path: '/api/search/', query: new Map([['q', 'x']]) });
+    expect(t.lastCall!.url).toBe('http://localhost:2785/api/search/?q=x');
+    expect(buildUrl('http://localhost:2785/', '/api/search', new URLSearchParams({ q: 'a b' }))).toBe(
+      'http://localhost:2785/api/search?q=a+b',
+    );
   });
 
   it('maps a 404 to OpenWANotFoundError with parsed body', async () => {
@@ -218,6 +420,96 @@ describe('OpenWAClient', () => {
     }
   });
 
+  it('exposes the body code, the retry delay and the response headers on an API error', async () => {
+    const fail = async (spec: MockResponseSpec): Promise<OpenWAApiError> =>
+      (await client(new MockTransport().passthrough(spec))
+        .sessions.list()
+        .catch((e: unknown) => e)) as OpenWAApiError;
+
+    const throttled = await fail({
+      status: 429,
+      headers: { 'Retry-After': '7' },
+      body: { statusCode: 429, message: 'ThrottlerException: Too Many Requests' },
+    });
+    expect(throttled).toBeInstanceOf(OpenWARateLimitError);
+    expect(throttled.retryAfterSeconds).toBe(7);
+    expect(throttled.code).toBeUndefined();
+    expect(throttled.headers?.get('retry-after')).toBe('7');
+
+    // Send pacing puts its wait in the body; a header must not shorten it.
+    const pacing = {
+      statusCode: 429,
+      error: 'Too Many Requests',
+      message: 'Daily send cap reached',
+      code: 'SEND_PACING_LIMITED',
+      retryAfterSeconds: 34521,
+    };
+    for (const headers of [undefined, { 'Retry-After': '1' }]) {
+      const err = await fail({ status: 429, headers, body: pacing });
+      expect(err.code).toBe('SEND_PACING_LIMITED');
+      expect(err.retryAfterSeconds).toBe(34521);
+    }
+
+    const dated = await fail({ status: 503, headers: { 'Retry-After': new Date(Date.now() + 2000).toUTCString() } });
+    expect(dated.retryAfterSeconds).toBeGreaterThanOrEqual(0);
+    expect(dated.retryAfterSeconds).toBeLessThanOrEqual(3);
+    // Only whole seconds or an HTTP date count; Date.parse would read '-5' or '1.5' as a past date.
+    for (const bad of ['soon', '-5', '1.5', 'Tue 5']) {
+      expect((await fail({ status: 503, headers: { 'Retry-After': bad } })).retryAfterSeconds).toBeUndefined();
+    }
+
+    // A wait is capped at 2147483 seconds, the longest a caller can pass to setTimeout (times 1000) without
+    // it firing at once, whether it comes from the header, an HTTP date or the body.
+    const ceiling = 2147483;
+    for (const huge of ['9999999999', '1'.repeat(25), '9'.repeat(400), '2147484']) {
+      expect((await fail({ status: 503, headers: { 'Retry-After': huge } })).retryAfterSeconds).toBe(ceiling);
+    }
+    expect((await fail({ status: 503, headers: { 'Retry-After': '2147483' } })).retryAfterSeconds).toBe(ceiling);
+    expect((await fail({ status: 503, headers: { 'Retry-After': '86400' } })).retryAfterSeconds).toBe(86400);
+    const farDate = await fail({ status: 503, headers: { 'Retry-After': 'Fri, 31 Dec 9999 23:59:59 GMT' } });
+    expect(farDate.retryAfterSeconds).toBe(ceiling);
+    for (const retryAfterSeconds of [1e300, 9999999999, 2147483.5]) {
+      const err = await fail({ status: 429, body: { statusCode: 429, message: 'x', retryAfterSeconds } });
+      expect(err.retryAfterSeconds).toBe(ceiling);
+    }
+
+    const logout = await fail({
+      status: 502,
+      body: { statusCode: 502, message: 'x', code: 'SESSION_LOGOUT_INCOMPLETE' },
+    });
+    expect(logout.code).toBe('SESSION_LOGOUT_INCOMPLETE');
+    const plain = await fail({ status: 500, text: 'oops', contentType: 'text/plain' });
+    expect(plain.code).toBeUndefined();
+    expect(plain.retryAfterSeconds).toBeUndefined();
+  });
+
+  it('keeps the text of an error body that is not JSON, and names the error', async () => {
+    // A proxy in front of the gateway answers 502 with a page of its own.
+    const page = '<html>Bad Gateway</html>';
+    const t = new MockTransport().on('GET', '/api/sessions', { status: 502, text: page, contentType: 'text/html' });
+    const err = (await client(t)
+      .sessions.list()
+      .catch((e: unknown) => e)) as OpenWAApiError;
+
+    expect(err).toBeInstanceOf(OpenWAApiError);
+    expect(err.name).toBe('OpenWAApiError');
+    expect(err.status).toBe(502);
+    expect(err.body).toBe(page);
+    expect(err.message).toContain(page);
+  });
+
+  it('joins a list of validation messages into the error message', async () => {
+    const t = new MockTransport().on('POST', '/api/sessions', {
+      status: 400,
+      body: { statusCode: 400, message: ['name must be a string', 'name should not be empty'], error: 'Bad Request' },
+    });
+    const err = (await client(t)
+      .sessions.create({ name: '' })
+      .catch((e: unknown) => e)) as OpenWAApiError;
+
+    expect(err.message).toContain('name must be a string, name should not be empty');
+  });
+
   it('falls back to the generic OpenWAApiError (with .status) for an unmapped status', async () => {
     const t = new MockTransport().on('GET', '/api/sessions', {
       status: 418,
@@ -237,6 +529,81 @@ describe('OpenWAClient', () => {
     await expect(c.sessions.list()).rejects.toBeInstanceOf(OpenWATimeoutError);
   });
 
+  it('leaves no timer running once a request has resolved or been refused', async () => {
+    // A timer left pending keeps a short script's process alive until the whole timeout has passed.
+    vi.useFakeTimers();
+    try {
+      const t = new MockTransport()
+        .on('GET', '/api/sessions/missing', {
+          status: 404,
+          body: { statusCode: 404, message: 'Session not found', error: 'Not Found' },
+        })
+        .on('GET', '/api/sessions', { body: [] });
+      const c = client(t);
+      await c.sessions.list();
+      expect(vi.getTimerCount()).toBe(0);
+
+      await expect(c.sessions.get('missing')).rejects.toBeInstanceOf(OpenWANotFoundError);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives up on a request after 30 seconds unless told otherwise', async () => {
+    vi.useFakeTimers();
+    try {
+      const unanswered: FetchLike = (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            reject(e);
+          });
+        });
+      const c = new OpenWAClient({ baseUrl: 'http://x', apiKey: 'k', fetch: unanswered });
+      const outcome = c.sessions.list().then(
+        () => 'resolved',
+        (e: unknown) => e,
+      );
+      // Armed before any time passes: a client that never times out fails here instead of hanging.
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(2);
+      const err = await outcome;
+      expect(err).toBeInstanceOf(OpenWATimeoutError);
+      expect((err as OpenWATimeoutError).name).toBe('OpenWATimeoutError');
+      expect((err as OpenWATimeoutError).message).toContain('30000ms');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('warns about a remote http:// base URL, and about no other', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      new OpenWAClient({ baseUrl: 'http://gateway.example', apiKey: 'k' });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain('gateway.example');
+
+      warn.mockClear();
+      for (const baseUrl of [
+        'http://localhost:2785',
+        'http://127.0.0.1:2785',
+        'http://[::1]:2785',
+        'https://gateway.example',
+      ]) {
+        new OpenWAClient({ baseUrl, apiKey: 'k' });
+      }
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('keeps the timeout armed while reading a stalled response body', async () => {
     const stalledBodyFetch: FetchLike = async (_url, init) => {
       const signal = init?.signal;
@@ -252,6 +619,25 @@ describe('OpenWAClient', () => {
       return new Response(body, { status: 200 });
     };
     const c = new OpenWAClient({ baseUrl: 'http://x', apiKey: 'k', timeoutMs: 5, fetch: stalledBodyFetch });
+
+    await expect(c.sessions.list()).rejects.toBeInstanceOf(OpenWATimeoutError);
+  });
+
+  it('reports a timeout, not the status, when a non-2xx response body stalls', async () => {
+    const stalledErrorFetch: FetchLike = async (_url, init) => {
+      const signal = init?.signal;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          signal?.addEventListener('abort', () => {
+            const error = new Error('body aborted');
+            error.name = 'AbortError';
+            controller.error(error);
+          });
+        },
+      });
+      return new Response(body, { status: 500 });
+    };
+    const c = new OpenWAClient({ baseUrl: 'http://x', apiKey: 'k', timeoutMs: 5, fetch: stalledErrorFetch });
 
     await expect(c.sessions.list()).rejects.toBeInstanceOf(OpenWATimeoutError);
   });
@@ -300,6 +686,55 @@ describe('OpenWAClient', () => {
     }
   });
 
+  it('trims a key read from a file, and refuses what fetch cannot send without repeating it', async () => {
+    const t = new MockTransport().on('GET', '/api/sessions', { body: [] });
+    const c = new OpenWAClient({ baseUrl: 'http://x', apiKey: ' owa_k1_secret\n', fetch: t.asFetch() });
+    await c.sessions.list();
+    expect(t.lastCall!.headers['x-api-key']).toBe('owa_k1_secret');
+
+    // An inner space is part of a passphrase key and is sent as it is.
+    const spaced = new OpenWAClient({ baseUrl: 'http://x', apiKey: 'correct horse battery', fetch: t.asFetch() });
+    await spaced.sessions.list();
+    expect(t.lastCall!.headers['x-api-key']).toBe('correct horse battery');
+
+    for (const bad of ['owa_k1_se\ncret', 'owa_k1_se\u0000cret', 'owa_k1_s\u2603cret']) {
+      let message = '';
+      try {
+        new OpenWAClient({ baseUrl: 'http://x', apiKey: bad });
+      } catch (error) {
+        message = String((error as Error).message);
+      }
+      expect(message).toContain('apiKey');
+      expect(message).not.toContain('cret');
+    }
+    expect(() => new OpenWAClient({ baseUrl: 'http://x', apiKey: '  \n' })).toThrow('apiKey is required');
+  });
+
+  it('refuses a default header value fetch cannot send, naming the header and not the value', () => {
+    for (const [name, value] of [
+      ['CF-Access-Client-Secret', 's3cret-token\nX-Injected: 1'],
+      ['X-Trace', 'a\u0000b'],
+      ['X-Name', 'snow\u2603'],
+    ]) {
+      let message = '';
+      try {
+        new OpenWAClient({ baseUrl: 'http://x', apiKey: 'k', defaultHeaders: { [name]: value } });
+      } catch (error) {
+        message = String((error as Error).message);
+      }
+      expect(message).toContain(`"${name}"`);
+      expect(message).not.toContain(value);
+    }
+    // A tab, printable ASCII and a Latin-1 character are sent as before, and a line break at either end of a
+    // value read from a file is what fetch trims.
+    expect(
+      () => new OpenWAClient({ baseUrl: 'http://x', apiKey: 'k', defaultHeaders: { 'X-Trace': 'a\tb caf\u00e9' } }),
+    ).not.toThrow();
+    expect(
+      () => new OpenWAClient({ baseUrl: 'http://x', apiKey: 'k', defaultHeaders: { 'X-Proxy-Token': 'tok\n' } }),
+    ).not.toThrow();
+  });
+
   it('keeps X-API-Key winning over defaultHeaders', async () => {
     const t = new MockTransport().on('GET', '/api/sessions', { body: [] });
     const c = new OpenWAClient({
@@ -346,6 +781,54 @@ describe('OpenWAClient', () => {
     expect(wire!.get('x-trace')).toBe('keep');
   });
 
+  it('lets a per-request header replace a default header that differs only in case', async () => {
+    let wire: Headers | undefined;
+    const recordingFetch: FetchLike = async (_url, init) => {
+      wire = new Headers(init?.headers);
+      return new Response('[]', { status: 200 });
+    };
+    const c = new OpenWAClient({
+      baseUrl: 'http://localhost',
+      apiKey: 'k',
+      defaultHeaders: { Accept: 'a', 'X-Trace': 'keep' },
+      fetch: recordingFetch,
+    });
+    await c.request({ method: 'GET', path: '/api/sessions', headers: { accept: 'b' } });
+    expect(wire!.get('accept')).toBe('b');
+    expect(wire!.get('x-trace')).toBe('keep');
+  });
+
+  it('sends the method of a raw request in upper case, whatever the caller wrote', async () => {
+    // fetch upper-cases GET, POST, PUT and DELETE itself but sends PATCH as written, and the gateway answers
+    // 400 to a lowercase method; a caller without the HttpMethod type can pass one.
+    const sent: Array<string | undefined> = [];
+    const recordingFetch: FetchLike = async (_url, init) => {
+      sent.push(init?.method);
+      return new Response('[]', { status: 200 });
+    };
+    const c = new OpenWAClient({ baseUrl: 'http://localhost', apiKey: 'k', fetch: recordingFetch });
+    for (const method of ['get', 'post', 'put', 'patch', 'delete', 'Patch', 'PATCH']) {
+      await c.request({ method: method as never, path: '/api/sessions' });
+    }
+    await c.requestBytes({ method: 'patch' as never, path: '/api/sessions' });
+    expect(sent).toEqual(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'PATCH', 'PATCH', 'PATCH']);
+  });
+
+  it('refuses a method that is not a string without leaving the request timer running', async () => {
+    // A timer left pending keeps a short script's process alive until the whole timeout has passed.
+    vi.useFakeTimers();
+    try {
+      const fetchSpy = vi.fn<FetchLike>(async () => new Response('[]', { status: 200 }));
+      const c = new OpenWAClient({ baseUrl: 'http://localhost', apiKey: 'k', timeoutMs: 5000, fetch: fetchSpy });
+      await expect(c.request({ method: 5 as never, path: '/api/sessions' })).rejects.toBeInstanceOf(TypeError);
+      await expect(c.requestBytes({ method: {} as never, path: '/api/sessions' })).rejects.toBeInstanceOf(TypeError);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('calls the global fetch unbound from the client config when none is injected', async () => {
     // Browsers and Workers reject a fetch invoked as a method of another object ("Illegal invocation").
     vi.stubGlobal('fetch', function (this: unknown) {
@@ -371,5 +854,23 @@ describe('OpenWAClient', () => {
     const c = new OpenWAClient({ baseUrl: 'http://localhost', apiKey: 'k', fetch: strictFetch });
     await expect(c.sessions.list()).resolves.toEqual([]);
     expect(receivers).toEqual([undefined]);
+  });
+
+  it('clones defaultHeaders on construction so post-hoc caller mutations do not alias requests', async () => {
+    const seen: Record<string, string>[] = [];
+    const fetchMock: FetchLike = async (_url, init) => {
+      seen.push({ ...(init?.headers as Record<string, string>) });
+      return new Response('[]', { status: 200 });
+    };
+    const defaultHeaders: Record<string, string> = { 'X-Tenant': 'alpha' };
+    const c = new OpenWAClient({ baseUrl: 'http://localhost', apiKey: 'k', fetch: fetchMock, defaultHeaders });
+
+    defaultHeaders['X-Tenant'] = 'mutated';
+    defaultHeaders['X-Injected'] = 'evil';
+
+    await c.sessions.list();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]['X-Tenant']).toBe('alpha');
+    expect(seen[0]['X-Injected']).toBeUndefined();
   });
 });

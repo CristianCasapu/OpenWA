@@ -4,10 +4,12 @@ import {
   Post,
   Body,
   BadRequestException,
+  ConflictException,
   HttpCode,
   HttpStatus,
   OnApplicationBootstrap,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBody } from '@nestjs/swagger';
 import {
@@ -18,7 +20,9 @@ import {
 import { RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { isPathWithin } from '../../common/utils/path-safety';
+import { ensurePrivateDir } from '../../common/utils/private-dir.util';
 import { StorageService } from '../../common/storage/storage.service';
+import { StorageWalkRefusedError } from '../../common/storage/storage-local-files';
 import { createLogger } from '../../common/services/logger.service';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../audit/entities/audit-log.entity';
@@ -26,6 +30,15 @@ import { ImportStorageDto } from './dto/import-storage.dto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
+
+const S3_UNAVAILABLE_DESCRIPTION =
+  'STORAGE_TYPE is s3 but the bucket is unreachable or its credentials are missing; nothing was read or written.';
+
+const WALK_REFUSED_DESCRIPTION =
+  'The local storage directory cannot be enumerated completely, so the answer would silently leave files out: ' +
+  'it holds a symbolic link, a directory the app cannot read, or one nested too deep. `message` names the path ' +
+  'relative to the storage root and the cause. Replace a link with a bind mount or fix the permissions, then ' +
+  'retry; nothing was written.';
 
 @ApiTags('infrastructure')
 @Controller('infra')
@@ -88,6 +101,11 @@ export class InfraStorageController implements OnApplicationBootstrap {
       return;
     }
 
+    // An archive an earlier version wrote sits in a directory it left 0755, and the migration flow keeps it across
+    // this restart: close the directory, as the media root is at every boot. Only once it was read, so a
+    // deployment that never exported gets no directory made.
+    ensurePrivateDir(exportDir);
+
     const now = Date.now();
     for (const entry of entries) {
       if (!entry.isFile()) continue;
@@ -107,17 +125,46 @@ export class InfraStorageController implements OnApplicationBootstrap {
   // STORAGE MIGRATION API
   // ============================================================================
 
+  /**
+   * A store the walk refuses to enumerate completely is a state the operator can fix, so the caller is told what and
+   * where instead of a bare 500. Any other failure stays an internal error.
+   */
+  private static refusalAsConflict(error: unknown): never {
+    if (error instanceof StorageWalkRefusedError) throw new ConflictException(error.message);
+    throw error;
+  }
+
+  /**
+   * With STORAGE_TYPE=s3 and the bucket unusable (credentials missing, or unreachable since boot),
+   * every StorageService operation quietly uses the local fallback directory. A count, export or
+   * import run in that state reports on the wrong store: an import lands on local disk while answering
+   * storageType 's3', and an export archives only the fallback files. Refuse instead, so the operator
+   * retries once the bucket is back rather than trusting a migration that did not reach it.
+   */
+  private async assertStorageBackendReady(): Promise<void> {
+    if (this.storageService.getCurrentStorageType() !== 's3') return;
+    if (await this.storageService.refreshS3Availability()) return;
+    throw new ServiceUnavailableException(
+      'S3 storage is not available (bucket unreachable or credentials missing); retry once GET /api/infra/status reports s3Available: true',
+    );
+  }
+
   @Get('storage/files/count')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Get file count in current storage' })
   @ApiResponse({ status: 200, description: 'File count and size', type: StorageFileCountResponseDto })
+  @ApiResponse({ status: 409, description: WALK_REFUSED_DESCRIPTION })
+  @ApiResponse({ status: 503, description: S3_UNAVAILABLE_DESCRIPTION })
   async getStorageFileCount(): Promise<{
     storageType: string;
     count: number;
     sizeBytes: number;
     sizeMB: string;
   }> {
-    const { count, sizeBytes } = await this.storageService.getFileCount();
+    await this.assertStorageBackendReady();
+    const { count, sizeBytes } = await this.storageService
+      .getFileCount()
+      .catch((error: unknown) => InfraStorageController.refusalAsConflict(error));
     return {
       storageType: this.storageService.getCurrentStorageType(),
       count,
@@ -137,40 +184,65 @@ export class InfraStorageController implements OnApplicationBootstrap {
       'POST /api/infra/storage/import.',
     type: StorageExportResponseDto,
   })
+  @ApiResponse({ status: 409, description: WALK_REFUSED_DESCRIPTION })
+  @ApiResponse({ status: 503, description: S3_UNAVAILABLE_DESCRIPTION })
   async exportStorage(): Promise<{ message: string; download: string }> {
+    await this.assertStorageBackendReady();
     // Note: In production, this would return a StreamableFile
     // For simplicity, we'll save to a temp file and return the path
-    const stream = await this.storageService.createExportStream();
     // Keep the export INSIDE data/ (under data/exports/): the import handler only accepts paths under
     // data/, and the documented backend-migration flow re-imports this file AFTER a container restart,
     // so it must live on the persistent volume — the OS temp dir is wiped on restart. The original
     // unbounded-accumulation leak is addressed by the TTL sweep below + a collision-proof filename
     // (a per-call UUID), not by relocating off the volume.
     const exportDir = path.join(process.cwd(), 'data', 'exports');
+    // The archive is a copy of every stored file, so it is as private as the store: an owner-only directory and
+    // file. mkdir's mode applies only to a directory it creates, so one an earlier version left 0755 is tightened
+    // too (best effort: a directory this process does not own keeps its mode).
     if (!fs.existsSync(exportDir)) {
-      fs.mkdirSync(exportDir, { recursive: true });
+      fs.mkdirSync(exportDir, { recursive: true, mode: 0o700 });
     }
+    ensurePrivateDir(exportDir);
     const exportPath = path.join(exportDir, `storage-export-${Date.now()}-${randomUUID()}.tar.gz`);
 
-    const writeStream = fs.createWriteStream(exportPath);
-    stream.pipe(writeStream);
-
-    await new Promise<void>((resolve, reject) => {
-      writeStream.on('finish', resolve);
-      // The archive is filled while it is written: destroying the source stops the export from
-      // opening further files once the sink has failed.
-      writeStream.on('error', (err: Error) => {
-        stream.destroy();
-        reject(err);
+    // Created only once the destination can be prepared: the archive starts reading files at once, and one
+    // nothing consumes would hold its open file and buffered bytes until the process exits.
+    const stream = await this.storageService
+      .createExportStream()
+      .catch((error: unknown) => InfraStorageController.refusalAsConflict(error));
+    let writeStream: fs.WriteStream | undefined;
+    try {
+      const sink = (writeStream = fs.createWriteStream(exportPath, { mode: 0o600 }));
+      await new Promise<void>((resolve, reject) => {
+        sink.on('finish', resolve);
+        // The archive is filled while it is written: destroying the source stops the export from
+        // opening further files once the sink has failed.
+        sink.on('error', (err: Error) => {
+          stream.destroy();
+          reject(err);
+        });
+        // pipe() does NOT forward source errors: a tar/gzip failure surfaces as an 'error' event on
+        // the source stream, which without a listener crashes the process. Fail the request instead and
+        // tear down the sink so its fd isn't held open waiting for a 'finish' that never comes.
+        stream.on('error', (err: Error) => {
+          sink.destroy();
+          reject(err);
+        });
+        stream.pipe(sink);
       });
-      // pipe() does NOT forward source errors: an archiver/gzip failure surfaces as an 'error' event on
-      // the source stream, which without a listener crashes the process. Fail the request instead and
-      // tear down the sink so its fd isn't held open waiting for a 'finish' that never comes.
-      stream.on('error', (err: Error) => {
-        writeStream.destroy();
-        reject(err);
-      });
-    });
+    } catch (error) {
+      // The TTL sweep below only covers a finished archive; a failed one would otherwise stay on the
+      // data volume until a restart a day later. Wait for the sink to close so the unlink cannot race
+      // an open that is still pending.
+      stream.destroy();
+      if (writeStream) {
+        const sink = writeStream;
+        sink.destroy();
+        if (!sink.closed) await new Promise<void>(resolve => sink.once('close', () => resolve()));
+      }
+      await fs.promises.unlink(exportPath).catch(() => undefined);
+      throw error;
+    }
 
     // Sweep the throwaway archive so repeated exports don't accumulate on the data volume.
     const ttlRaw = Number.parseInt(process.env.STORAGE_EXPORT_TTL_MS ?? '', 10);
@@ -202,9 +274,17 @@ export class InfraStorageController implements OnApplicationBootstrap {
   // string while the handler takes an object.
   @ApiBody({ type: ImportStorageDto, description: 'Path to tar.gz file to import' })
   @ApiResponse({ status: 200, description: 'Import result', type: StorageImportResponseDto })
+  @ApiResponse({
+    status: 400,
+    description:
+      '`filePath` is outside the data directory or does not exist, or the archive could not be read or ' +
+      'broke a resource cap. Entries written before an abort are kept.',
+  })
+  @ApiResponse({ status: 503, description: S3_UNAVAILABLE_DESCRIPTION })
   async importStorage(
     @Body() body: ImportStorageDto,
-  ): Promise<{ imported: boolean; count: number; storageType: string }> {
+  ): Promise<{ imported: boolean; count: number; failed: number; storageType: string }> {
+    await this.assertStorageBackendReady();
     const { filePath } = body;
 
     // `filePath` is fully caller-controlled. Restrict it to the app's data
@@ -221,28 +301,67 @@ export class InfraStorageController implements OnApplicationBootstrap {
       throw new BadRequestException(`File not found: ${filePath}`);
     }
 
-    const readStream = fs.createReadStream(resolved);
+    let realDataDir: string;
+    let realTarget: string;
+    try {
+      realDataDir = fs.realpathSync(dataDir);
+      realTarget = fs.realpathSync(resolved);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new BadRequestException('Import file not found');
+      }
+      throw error;
+    }
+
+    if (!isPathWithin(realDataDir, realTarget)) {
+      throw new BadRequestException('filePath must reference a file inside the data directory');
+    }
+
+    const readStream = fs.createReadStream(realTarget);
     // importFromStream rejects on archive/gzip/read failures (its streams carry error listeners, so a
     // bad file fails the request instead of crashing the process on an unhandled 'error' event). The
     // failures that reach here are almost always a problem with the caller-supplied file (not a gzip,
     // not a tar, unreadable, over the resource caps), so surface them as a 400 with the real reason
     // rather than an opaque 500.
     let count: number;
+    let failed: number;
     try {
-      count = await this.storageService.importFromStream(readStream);
+      ({ imported: count, failed } = await this.storageService.importFromStream(readStream));
     } catch (error) {
-      throw new BadRequestException(`Storage import failed: ${error instanceof Error ? error.message : String(error)}`);
+      const message = error instanceof Error ? error.message : String(error);
+      // An abort keeps the entries written before it (there is no rollback), so it is audited too,
+      // with the partial counts when the import attaches them to its rejection, so the row says how much changed.
+      const partial = error as { imported?: number; failed?: number } | null | undefined;
+      await this.auditService?.logWarn(AuditAction.INFRA_STORAGE_IMPORTED, {
+        metadata: {
+          aborted: true,
+          error: message,
+          storageType: this.storageService.getCurrentStorageType(),
+          count: partial?.imported,
+          failed: partial?.failed,
+        },
+      });
+      throw new BadRequestException(`Storage import failed: ${message}`);
     }
     const storageType = this.storageService.getCurrentStorageType();
 
-    // Audit the bulk media-import (files written into the active storage backend).
-    await this.auditService?.logInfo(AuditAction.INFRA_STORAGE_IMPORTED, {
-      metadata: { count, storageType },
-    });
+    // A bad or traversing entry is skipped by design, so one refusal does not fail the import. An
+    // archive whose every entry was refused (the store rejects writes) wrote nothing and says so.
+    const imported = !(failed > 0 && count === 0);
+
+    // Audit the bulk media-import (files written into the active storage backend); one whose every
+    // entry was refused is recorded as a warning.
+    const audit = { metadata: { count, failed, storageType } };
+    if (imported) {
+      await this.auditService?.logInfo(AuditAction.INFRA_STORAGE_IMPORTED, audit);
+    } else {
+      await this.auditService?.logWarn(AuditAction.INFRA_STORAGE_IMPORTED, audit);
+    }
 
     return {
-      imported: true,
+      imported,
       count,
+      failed,
       storageType,
     };
   }

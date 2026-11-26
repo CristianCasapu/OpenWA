@@ -1,5 +1,6 @@
 import 'reflect-metadata';
-import { DataSource } from 'typeorm';
+import { DataSource, TableColumn } from 'typeorm';
+import { AddMessagesFts1782400000000 } from '../../../database/migrations/1782400000000-AddMessagesFts';
 import { Message, MessageDirection } from '../../../modules/message/entities/message.entity';
 import { Session } from '../../../modules/session/entities/session.entity';
 import { BuiltInFtsProvider } from './builtin-fts.provider';
@@ -8,10 +9,11 @@ import { BuiltInFtsProvider } from './builtin-fts.provider';
  * The state no other spec constructs: a database whose `messages` rows predate the FTS schema, with
  * the migration NOT applied.
  *
- * `builtin-fts.provider.spec.ts`, `search-dual-db.spec.ts` and `test/search.e2e-spec.ts` all run
- * `AddMessagesFts…up()` first, so the index is always populated by the migration's own backfill and
- * the provider's backfill branch never executes. That is why this shipped and survived: the branch
- * has no coverage, not weak coverage.
+ * The other search specs (`builtin-fts.provider.spec.ts` and `search-dual-db.spec.ts` among them) run
+ * `AddMessagesFts…up()` first, so the index is always populated by the migration's own backfill, and
+ * `test/search.e2e-spec.ts` boots only on an empty or already indexed database, so the provider's
+ * backfill branch never executes. That is
+ * why this shipped and survived: the branch has no coverage, not weak coverage.
  *
  * `messages_fts` is an FTS5 **external-content** table, so `count(*)` on it scans `messages` and
  * returns that table's row count rather than the number of indexed documents. The document count
@@ -142,17 +144,72 @@ describe('BuiltInFtsProvider — backfilling an index built after the rows', () 
   });
 
   /**
-   * Known-negative. The migration backfills `WHERE "body" IS NOT NULL`; the repair must reproduce
-   * that contents exactly rather than indexing a NULL body as an empty document, which would make
-   * the index disagree with the schema it repairs.
+   * All rows, including NULL-body rows, must be indexed consistently with _ai triggers so FTS5
+   * integrity-check passes and subsequent UPDATE/DELETE operations never throw SQLITE_CORRUPT_VTAB.
    */
-  it('does not index a NULL body, matching what the migration produces', async () => {
-    await ds.getRepository(Message).insert([{ ...row('', 4), body: null as unknown as string }]);
+  it('indexes NULL-body rows consistently, passes integrity-check, and supports clean deletes and search', async () => {
+    await ds.getRepository(Message).insert([
+      { ...row('', 4), id: 'null-a', body: null as unknown as string },
+      { ...row('', 5), id: 'null-b', body: null as unknown as string },
+    ]);
+
+    const provider = new BuiltInFtsProvider(ds);
+    await provider.onModuleInit();
+
+    expect(await docsize()).toBe(4);
+    await expect(
+      ds.query(`INSERT INTO "messages_fts"("messages_fts", "rank") VALUES ('integrity-check', 1)`),
+    ).resolves.toBeDefined();
+    await expect(ds.getRepository(Message).delete({ id: 'null-a' })).resolves.toBeDefined();
+    await expect(
+      ds.getRepository(Message).update({ id: 'null-b' }, { body: 'updated after null' }),
+    ).resolves.toBeDefined();
+    expect(await found('legacy')).toHaveLength(2);
+    expect((await provider.search({ q: 'updated' })).hits.map(h => h.messageId)).toEqual(['null-b']);
+  });
+
+  it('heals a pre-existing corrupt messages_fts index with missing NULL-body entries on boot', async () => {
+    await ds.getRepository(Message).insert([{ ...row('', 4), id: 'null-legacy', body: null as unknown as string }]);
+    await ds.query(`CREATE VIRTUAL TABLE "messages_fts" USING fts5(body, content='messages', content_rowid='rowid')`);
+    await ds.query(
+      `INSERT INTO "messages_fts"("rowid", "body") SELECT "rowid", "body" FROM "messages" WHERE "body" IS NOT NULL`,
+    );
+
+    const provider = new BuiltInFtsProvider(ds);
+    await provider.onModuleInit();
+
+    await expect(
+      ds.query(`INSERT INTO "messages_fts"("messages_fts", "rank") VALUES ('integrity-check', 1)`),
+    ).resolves.toBeDefined();
+    await expect(ds.getRepository(Message).delete({ id: 'null-legacy' })).resolves.toBeDefined();
+    expect(await found('legacy')).toHaveLength(2);
+  });
+
+  /**
+   * A synchronize-driven table rebuild. TypeORM's SQLite column change copies the rows into a new
+   * table without their implicit rowid, so after any delete the survivors are renumbered and every
+   * index entry keyed on an old rowid now describes a different message. The gap repair alone sees
+   * nothing missing for the renumbered rows and leaves the index pointing at the wrong bodies.
+   */
+  it('re-indexes from scratch after a table rebuild renumbered the rowids', async () => {
+    expect(await nullBodies()).toBe(0);
+    const repo = ds.getRepository(Message);
+    await new BuiltInFtsProvider(ds).onModuleInit();
+    await repo.insert([row('charlie fresh', 3)]);
+    await repo.delete({ body: 'alpha legacy' });
+
+    const qr = ds.createQueryRunner();
+    await qr.addColumn('messages', new TableColumn({ name: 'rebuilt', type: 'text', isNullable: true }));
+    await qr.release();
+    const rowids: Array<{ rowid: number }> = await ds.query(`SELECT rowid FROM "messages" ORDER BY rowid`);
+    expect(rowids.map(r => r.rowid)).toEqual([1, 2]); // renumbered: the precondition of this case
 
     await new BuiltInFtsProvider(ds).onModuleInit();
 
-    expect(await docsize()).toBe(2);
-    expect(await found('legacy')).toHaveLength(2);
+    expect(await found('bravo')).toEqual(['bravo legacy']);
+    expect(await found('charlie')).toEqual(['charlie fresh']);
+    expect(await found('alpha')).toEqual([]);
+    expect(await indexMatchesContent()).toBe('consistent');
   });
 
   /**
@@ -171,5 +228,18 @@ describe('BuiltInFtsProvider — backfilling an index built after the rows', () 
 
     expect((await repo.findOneOrFail({ where: { id: target.id } })).body).toBe('alpha edited');
     expect(await found('edited')).toHaveLength(1);
+  });
+
+  it('skips redundant DROP+CREATE TRIGGER when migration already created multiline triggers', async () => {
+    const qr = ds.createQueryRunner();
+    await new AddMessagesFts1782400000000().up(qr);
+    await qr.release();
+
+    const querySpy = jest.spyOn(ds, 'query');
+    await new BuiltInFtsProvider(ds).onModuleInit();
+    const sqls = querySpy.mock.calls.map(([sql]) => String(sql));
+    querySpy.mockRestore();
+
+    expect(sqls.some(sql => /DROP TRIGGER/i.test(sql) || /CREATE TRIGGER/i.test(sql))).toBe(false);
   });
 });

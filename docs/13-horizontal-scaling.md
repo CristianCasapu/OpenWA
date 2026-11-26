@@ -9,18 +9,24 @@
 > (`leaseExpiresAt`). A process claims a session before starting its engine and refuses
 > when another node holds a live claim, so two replicas can no longer both launch the same
 > session — which is what corrupted the shared LocalAuth directory. A booting process also
-> resets only the sessions it may claim, instead of reporting a live peer's sessions as
-> disconnected. Claims are released on a clean shutdown and expire otherwise, so failover
+> resets only the sessions it may claim (its own, unowned ones, and those whose holder's lease
+> has lapsed), instead of reporting a peer's sessions as disconnected while its lease is live.
+> Claims are released on a clean shutdown and expire otherwise, so failover
 > does not depend on one. `NODE_ID` names the process; it defaults to the hostname and must
-> be stable across restarts.
+> be stable across restarts and unique per running process: two processes sharing a hostname
+> (host networking, pm2 cluster mode) must each set it, and a node that sees another process
+> renewing leases under its `NODE_ID` logs `duplicate_node_id`.
 >
 > A node that loses its claim gives up the engine. A lease can lapse while the process is
 > perfectly healthy — a slow query is enough — after which a peer may legitimately take the
-> session; renewal detects the loss and tears the local engine down at the next heartbeat, so
-> any two-engine overlap is bounded to roughly one heartbeat interval (and a teardown failure
-> is logged as an error rather than silently retried). A failed renewal is deliberately not
-> read as a loss: the TTL is sized to absorb a database blip, and concluding otherwise would
-> stop every healthy engine on the node.
+> session; while the holder can reach the database, renewal detects the loss and tears the local
+> engine down at the next heartbeat, so any two-engine overlap is bounded to roughly one heartbeat
+> interval (and a teardown failure is logged as an error rather than silently retried). A failed
+> renewal is deliberately not read as a loss: the TTL is sized to absorb a database blip, and
+> concluding otherwise would stop every healthy engine on the node. The price is the partition case:
+> a holder that cannot reach the database keeps its engines, a peer may adopt the session once the
+> lease lapses, and both engines run until the holder's first successful renewal after it
+> reconnects, so the overlap lasts as long as the outage plus up to one heartbeat.
 >
 > Bulk-send batches follow the same rule. A batch is only ever driven by the process
 > holding its session's engine, so a booting replica now reaps only the batches whose
@@ -34,7 +40,8 @@
 > sessions in a running-or-should-be state are adopted; mid-pairing and operator-`failed`
 > ones are left alone, and a cleanly stopped session releases its claim so it is never
 > "lapsed". Adopting a session fails its stuck in-flight batches (no auto-resume — the dead
-> node's already-sent messages are unknowable). Adopting is gated by the same
+> node's already-sent messages are unknowable), and so does an explicit `POST /start` or `POST /stop`
+> of a session whose holder's lease lapsed. The sweep's adoption is gated by the same
 > `AUTO_START_SESSIONS` flag as boot auto-start; the sweep itself is not, and runs on every node,
 > because it also has a job that starts nothing: a row a vanished node left `ready`, `initializing`,
 > `authenticating` or `action_required` is marked disconnected once its lease expired more than two
@@ -42,17 +49,48 @@
 > `qr_ready` row is marked too while it has no phone, since the sweep never adopts a row without one;
 > a `qr_ready` row with a phone keeps its status, so the correction never makes it adoptable.
 > Nothing else revisits such a row, since the boot reset skips a foreign claim that is still live.
+> An adoption whose launch fails before its engine exists releases the claim and marks the row disconnected,
+> so the session is not offered to the sweep again: it waits for an explicit `POST /start` or the next boot's
+> auto-start. One whose engine fails to initialize is left failed, for an operator, like any failed start;
+> one whose initialization times out is left disconnected, so the next boot auto-starts it.
+> A session an operator stopped (`POST /stop` or `/force-kill`), or whose `DELETE` failed part-way or
+> died with its node, is never adopted, even when its claim did lapse, until an explicit `POST /start`.
+> While versions are mixed during an upgrade, a node still on 0.25.0 does not read a `DELETE`'s record:
+> it can adopt such a session, and a `POST /start` it serves leaves the record in place.
+> A stop during a delete preserves its claim, including repeated stops after its lease expires or
+> becomes NULL. If another node takes over an expired claim, each later removal transaction checks
+> the new owner and refuses the old delete. No transaction remains open across a hook.
+> Successful adoption cleanup commits with its claim or expired-claim release, so delayed cleanup cannot fail
+> a later owner's new batches. Older nodes do not preserve these delete holds, fence each removal
+> transaction, or serialize adoption cleanup with ownership changes. Upgrade every
+> node before relying on them; older backup importers also treat the combined delete/stop record
+> as unknown. Older nodes also lack the final ownership check on a stop write, so they can still report a stop
+> as successful while a peer starts the session. Upgrade every node before relying on that fence.
 >
 > Known limitation: a holder that is alive but cannot reach the database for more than three lease
 > TTLs minus one heartbeat (160s at defaults) is marked disconnected by a peer too, and does not write its status back when it reconnects. Its
 > renewal still finds its own claim, so it detects no loss, and a steadily connected engine emits no
 > new status. The row reads `disconnected` until that engine's status next changes.
 >
+> Known limitation: the boot reset takes a lease that lapsed by any amount, where the sweep's status
+> correction above waits for more than two TTLs. A healthy peer's lease can lapse for a second, so a node
+> that boots in that moment marks the peer's `ready` session `disconnected`. With `AUTO_START_SESSIONS` on,
+> that node then claims the session, when the row has a phone, carries no operator stop or delete marker and the
+> node passes the normal capacity and lease checks, and the peer gives up its engine at its next heartbeat, as in an
+> adoption. When it does not (auto-start off, the node at its session cap, or the peer renewing first),
+> nothing writes the status back while the peer keeps renewing: the row reads `disconnected` until that
+> engine's status next changes. A peer's `qr_ready` session that has a phone is reset the same way, and
+> with auto-start on boot launches it under the same conditions, a start the sweep avoids by leaving such a row as it is. The reset
+> stays this broad because a single node recreated under a new hostname (`NODE_ID` unset) finds its
+> previous identity's rows foreign: narrower, a `qr_ready` row with a phone would keep its status with no
+> engine behind it, and `ready` rows would read active until the sweep corrects them minutes later. More
+> than one node is not a supported topology (see above), and the shipped chart keeps `replicaCount: 1`.
+>
 > **Request routing now exists, opt-in via `NODE_URL`.** When every node sets its own
 > reachable URL (e.g. `NODE_URL=http://10.0.0.5:2785`), a session-scoped request landing on
 > a non-owner is forwarded to the live owner and the owner's response is relayed back
 > (`x-openwa-served-by` names it). The forward happens after API-key auth, carries the
-> caller's credentials (both nodes share the auth database), is bounded by
+> caller's credentials, is bounded by
 > `SESSION_PROXY_TIMEOUT_MS` (default 60s), and is one hop only — a forwarded request is
 > never forwarded again; one that still lands on a live non-owner (stale ownership, or a
 > client-forged hop marker) is refused with a retryable 409 rather than executed there. A
@@ -65,6 +103,23 @@
 > proxy under that prefix (`NODE_URL=https://gw.example.com/node-a`); a node reached directly takes
 > none. A `NODE_URL` ending in `/api` forwards to `/api/api/...`, and every routed request answers
 > `404`.
+>
+> **The owner authenticates a forwarded request again, against its own key store.** API keys and the
+> audit log live in each node's main SQLite file (`MAIN_DATABASE_NAME`, default `./data/main.sqlite`),
+> not in the shared data database, and nothing replicates them. A forwarded key must therefore also
+> exist on the owner. The receiving node checks its own copy's role, `allowedIps`, `allowedSessions`
+> and `allowedChats` before forwarding, and the owner checks its copy again; a filtered list, such as
+> a session's chats, is filtered by the owner's copy alone. A missing or narrower copy on the owner
+> answers `401` or `403` (or a shorter list). A broader one is accepted and widens those lists, so
+> keep the copies identical. A key created through the API or the dashboard gets a fresh random value
+> and exists only on the node that created it. Matching keys come only from the same
+> `API_MASTER_KEY` seeded on each node's first boot (it seeds only while no key exists), or from a
+> copy of one node's `main.sqlite` taken while it is stopped (never one file shared over network
+> storage), which authenticates only on nodes with the same `API_KEY_PEPPER`, since the copied hashes
+> carry the source node's pepper. Each node's audit log records only the requests it handled.
+> Dashboard browser sessions (`openwa_session` cookies stored in `browser_sessions` inside `main.sqlite`)
+> are also node-local: cross-node forwarding returns `409` for cookie-only requests, because the
+> forwarding node never holds the raw API key to replay to the owner.
 >
 > **List and stats routes answer from the node that received them.** `GET /api/sessions` and
 > `GET /api/sessions/stats/overview` name no session, so they are never forwarded. `lastError`,
@@ -87,25 +142,58 @@
 > may already have carried it out, so a non-idempotent call such as a message send must not
 > be repeated blindly on either.
 >
-> **The lease compares timestamps written by different nodes, so their clocks must agree.** Each
-> node writes `leaseExpiresAt` from its own clock and reads every other node's the same way, so a
-> node whose clock runs more than one lease TTL (default 60s) ahead sees healthy peers as lapsed and
-> will take their sessions over. Run NTP (or any time sync) on every node — the default on ordinary
-> server images — and treat a skew larger than `SESSION_LEASE_TTL_MS` as a misconfiguration.
-> The status correction reads the same timestamps: a node whose clock runs more than three TTLs minus
-> one heartbeat ahead (160s at defaults) marks a healthy peer's sessions disconnected, even with
-> `AUTO_START_SESSIONS` off, and nothing writes them back. The zone each node runs in is no longer
-> part of this: on PostgreSQL the data connection binds, parses and defaults every timestamp in UTC
-> ([05 - Database Design](./05-database-design.md#timestamps-on-postgresql-are-utc)), so two nodes in
-> different zones, or one zone that observes daylight saving, still
-> read each other's leases as the instants they were written at. Only the clocks have to agree.
-> One exception, during an upgrade: a node still on 0.23.5 or earlier writes the lease in its own
-> local wall time, so while versions are mixed the old cross-zone error above is back for as long as
-> the older node keeps renewing. Running every node in `TZ=UTC` (the image default) removes it.
+> **The owner lookup can fail first.** A node with `NODE_URL` reads a session's owner before it routes any
+> request for the session. When the database cannot serve that read for the moment (a dropped, refused or timed-out
+> connection, a connection limit, a locked SQLite file, a database starting up or shutting down), the node answers
+> `503` and nothing was done, so the request is safe to retry; a statement the database rejects stays `500`.
 >
-> **A forwarded request is throttled on both nodes.** The receiving node counts it before
-> forwarding, and the owner counts it again on arrival; with `REDIS_ENABLED=true` both counts land
-> in the same shared bucket. Size the rate limits with that in mind for a routed deployment.
+> **A large answer is relayed as it arrives.** The forwarding node holds an answer of up to
+> 4 MiB whole: a read that fails answers `502` or `504`, and nothing of the owner's status
+> or headers is passed on. A larger answer, such as a media download, is passed on as it
+> arrives instead, so that concurrent downloads through a node that does not own the session
+> do not each hold a copy in its memory. It carries the owner's `Content-Length` when the
+> owner sent one and the body was not encoded. `SESSION_PROXY_TIMEOUT_MS` then covers the owner's reply up to those first
+> 4 MiB and no more, so a slow client is not cut by it, and an owner that stops sending is
+> ended by the HTTP client's own limit of 5 minutes without data. A failure once the relay has
+> begun can no longer answer `502`: the connection to the client is cut, so a short body
+> cannot pass for the whole one, and the client should repeat the download.
+>
+> **On PostgreSQL, leases and expiry checks use the database clock (`clock_timestamp() AT TIME ZONE 'UTC'`).**
+> Every lease write (`claimedAt`, `leaseExpiresAt`) and every lease predicate (claiming, starting,
+> renewing, releasing, proxy owner lookup, `engineLoaded` reads, retirement checks, takeover
+> sweeps, and stranded-row status corrections) is evaluated against PostgreSQL's UTC clock
+> ([05 - Database Design](./05-database-design.md#timestamps-on-postgresql-are-utc)), and `renew()`
+> records the DB-written expiry via `UPDATE ... RETURNING` so duplicate-`NODE_ID` detection compares
+> database timestamps against database timestamps. A node whose local clock drifts ahead or behind
+> the database cannot falsely steal a healthy peer's session, mark it disconnected, or log false
+> `duplicate_node_id` alerts. SQLite remains a single-node dialect and uses the local process clock.
+> Keep ordinary NTP sync enabled on peer nodes anyway, both for mixed-version rolling upgrades
+> (older nodes write local process timestamps) and for the 30-second timestamp window of
+> `SESSION_PROXY_SECRET` inter-node hop signatures.
+>
+> **Hot-path engine status, metadata writes, and notifications are SQL-fenced on `nodeId`.** In
+> addition to checking in-memory ownership before acting, `SessionStatusBroadcaster.updateStatus`,
+> `SessionEngineControls.logout`, `SessionEngineEventWiring`, and `SessionEngineLifecycle`
+> (`handleEngineReady`, `handleEngineDisconnected`, `handleEnginePushName`, `initializeEngine`,
+> `rejectRebind`, `scheduleReconnect`, `executeReconnect`, and terminal unlink handling) fence row
+> updates on `{ id, nodeId }` (with `nodeId IS NULL` permitted only on retirement/cleanup paths
+> where a claim may already have been released) and confirm live row ownership before launching
+> reconnect engines or emitting external side effects. When a peer takes over a row mid-flight, a
+> stale node's write matches zero rows and suppresses status, QR, ready, disconnect, restriction,
+> reconnect-loop, and error webhooks, WebSocket events, audits, and hooks.
+>
+> **Forwarded requests can be single-counted with `SESSION_PROXY_SECRET`.** Without
+> `SESSION_PROXY_SECRET`, a forwarded request is throttled on both nodes: the receiving node counts
+> it before forwarding, and the owner counts it again on arrival (with `REDIS_ENABLED=true` and each
+> peer listed in the owner's `TRUSTED_PROXIES`, both counts land in the same shared bucket; without
+> `TRUSTED_PROXIES`, the owner pools all forwarded traffic from a peer into a bucket keyed on that
+> peer's address). Setting the same `SESSION_PROXY_SECRET` (at least 16 characters) on every node
+> authenticates inter-node hops with an HMAC-SHA256 signature (`x-openwa-forwarded`,
+> `x-openwa-forwarded-ts`, `x-openwa-forwarded-sig`) bound to the forwarding node ID, HTTP method,
+> request path, and a 30-second timestamp window. When the owner verifies that signature, its
+> throttler skips the hop so each forwarded request consumes one token (on the receiving node, whose
+> `X-RateLimit-*` response headers remain intact). Missing, forged, tampered, or expired hop headers
+> fail closed and are throttled normally.
 >
 > Forwards carry the client address in `x-forwarded-for` (inbound chain preserved, the
 > observed peer appended). For an `allowedIps`-restricted key or the per-IP throttler to see
@@ -119,26 +207,73 @@
 > connected to node A receives an event raised on node B. Scope honestly: this distributes event
 > **fan-out only**. The per-key WS rate-limit buckets (counted per replica) and the engine registry
 > are still process-local. Without `REDIS_ENABLED` the adapter is inert and delivery is single-node,
-> exactly as before.
+> exactly as before. With it, each replica holding at least one chat-restricted socket registers a
+> lightweight Redis presence lease (`openwa:ws:restricted-nodes` set plus a 30-second per-node TTL
+> key refreshed every 10 seconds and removed on disconnect or shutdown). When Redis confirms zero
+> restricted nodes exist cluster-wide, emitting nodes skip `lid_mappings` lookups and chat-room
+> fan-out completely. If the Redis presence client is absent, disconnected, or errors, the emitting
+> node fails open and expands the chat so restricted subscribers on peers never miss events. When
+> chat-restricted expansion runs (because this node or a peer holds a restricted socket, or during a
+> fail-open fallback), an event of a one-to-one chat costs the emitting node one or two `lid_mappings`
+> lookups (one for a `@lid` chat, none for a group). Events about one chat of one session that are
+> raised together share an in-flight lookup, and both mapped and unmapped answers are reused for 5
+> seconds (for up to 1,000 chats). Newly learned mappings persisted locally immediately evict stale
+> negative entries for both the LID and phone JID; a mapping learned on another replica can be seen up
+> to 5 seconds late, and after a mapping is removed or moved, events of that chat can keep reaching
+> sockets restricted to the old identity for up to 5 seconds.
 >
-> **Mid-connection key eviction converges on a timer, not a broadcast.** The node that processes a
-> revoke, delete, or narrowing tears down that key's sockets synchronously, in the same request.
-> Nothing is published to peers; instead every node re-validates the keys behind its own live
-> sockets against the database once a minute (`EventsGateway.sweepApiKeyAuthorization`, one batched
-> read of the key ids currently holding sockets) and evicts on a row that is gone, inactive, expired,
-> or whose role, `allowedIps`, `allowedSessions`, `allowedChats` or expiry no longer matches the snapshot the socket
-> authenticated with. So a peer node's sockets close within a minute of the change. Before, a revoke,
-> delete or expiry there waited for the client's next subscribe, and a narrowing was never caught at
-> all: it leaves the key valid, so only the new subscribe is rejected while every room joined earlier
-> stays joined. That minute is the current worst case for a socket streaming events its key has just
-> lost; a key's REST calls are rejected immediately everywhere, since REST reads the row per request.
+> **The fan-out to other replicas is best effort and keeps no replay queue.** A Redis that pauses for less
+> than 10 s (a snapshot fork, a slow fsync) answers afterwards, and every event raised meanwhile reaches the
+> other replicas late, at up to about 1,200 events a second; above that the cap described below applies
+> first and drops the frames beyond it. A longer silence, a restart, a failover or an outage drops the
+> connection a node publishes on, and what was written to it may be lost with it, or may still reach the
+> other replicas late and after newer events, which their clients then apply out of order. The events that
+> node raises while it is disconnected, plus its reconnect backoff of up to 5 s once Redis is back, are
+> dropped for the clients connected to the other replicas: they are not delivered late and not twice.
+> Clients connected to the node that raised an event are served directly, and webhooks do not use this path,
+> so neither is affected. Memory is bounded in two ways. A Redis that sends nothing for 10 s has the
+> connection destroyed, and the node holds nothing more for it; what it had already held, at most 10 s of
+> events, is freed once the node has reconnected. A Redis that keeps answering, but slower than events are
+> raised, is never silent for 10 s, so a cap bounds it instead: once the node holds 12,000 unanswered events
+> (10 s at 1,000 events a second, with a fifth to spare) and the backlog has outlived 2 s, meaning the count
+> has not been below 6,000 for that long, it drops further frames for the other replicas until the count is
+> back below 6,000, with a warning when dropping starts and another, with the count, when it ends. The node
+> can hold the traffic of those 2 s on top of the 12,000. A burst raised in a single tick is not cut as long
+> as raising it past its 6,000th frame takes under 2 s: a healthy Redis answers it right after, and the node
+> holds it until then. A synchronous burst that takes longer than that to raise past 6,000 frames is cut at
+> 12,000 even against a healthy Redis, and the warning names the unanswered count. A replica whose own Redis
+> connection is reconnecting also misses what the others publish meanwhile. The connection a replica receives
+> on only listens, so it is pinged every 15 s and replaced when an answer takes over 30 s: one that stops
+> answering without being closed (a proxy in the path that keeps its side open, a NAT or a firewall that drops
+> the flow) costs that replica at most about 45 s of the others' events before it subscribes again. A Redis
+> that pauses for up to 30 s keeps that connection, so the replica still receives late what the others had
+> written before their own 10 s deadline; a longer silence while a ping waits replaces it, and what the others
+> had published into that silence is then lost for that replica.
+>
+> **Mid-connection key eviction converges on a timer, not a broadcast, and only on one node.** The
+> node that processes a revoke, delete, or narrowing tears down that key's sockets synchronously, in
+> the same request. Nothing is published to peers. Every node re-validates the keys behind its own
+> live sockets against its own key store once a minute (`EventsGateway.sweepApiKeyAuthorization`, one
+> batched read of the key ids currently holding sockets) and evicts on a row that is gone, inactive,
+> expired, or whose role, `allowedIps`, `allowedSessions`, `allowedChats` or expiry no longer matches
+> the snapshot the socket authenticated with. That catches an expiry, and a change written to the
+> node's main database other than through its own API. Before this sweep, a revoke, delete or expiry
+> that reached a node that way waited for the client's next subscribe, and a narrowing was never
+> caught at all: it leaves the key valid, so only the new subscribe is rejected while every room
+> joined earlier stays joined. REST reads the row per request, so the node that processed a change
+> rejects the key's REST calls at once. Every other node keeps accepting the key, on REST and on its
+> sockets, until the same change is made there: repeat a revoke, delete, expiry change or narrowing
+> on every node.
 >
 > **What does not exist yet, and is why one replica is still the answer.** The cross-replica gap just
-> named (WS rate-limit state) remains process-local. Not every lifecycle path is fenced: the
-> liveness watchdog and reconnect timers still act on whatever is in the local
-> registry. `BulkMessageService` keeps its live batch state in process, so a takeover cannot resume
-> a batch — only fail it. MCP/agent tool invocations execute on the node that received them rather
-> than being forwarded.
+> named (WS rate-limit state) remains process-local. API keys and the audit log are per node: each
+> node keeps them in its own main SQLite file, so a key created, revoked or narrowed on one node is
+> unchanged on the others (see the routing paragraph above). `BulkMessageService` keeps its live
+> batch state in process, so a takeover cannot resume a batch, only fail it. MCP/agent tool
+> invocations execute on the node that received them rather than being forwarded. A key restricted
+> to selected chats matches a chat's `@lid` and phone forms through the shared `lid_mappings` table;
+> while a node cannot read that table, it matches with the pairings it holds in memory, which
+> another node may have changed since.
 >
 > Everything below (node affinity, `replicas: 3`) remains a **design sketch** until those
 > land.
@@ -197,16 +332,10 @@ Since WhatsApp sessions maintain active connections (a browser instance for `wha
 
 ### Strategy 1: Session-to-Node Mapping (Recommended)
 
-Store session-node mapping in the database. **(Not implemented — no `node_id` / `node_url` column
-exists in any entity or migration; the DDL below is illustrative of the future design.)**
-
-```sql
--- Illustrative only: these columns do not exist in the shipped schema
-ALTER TABLE sessions ADD COLUMN node_id VARCHAR(50);
-ALTER TABLE sessions ADD COLUMN node_url VARCHAR(255);
-```
-
-The load balancer reads the mapping and routes accordingly.
+This mapping ships: each `sessions` row records its owner in `nodeId`, `nodeUrl`, `claimedAt` and
+`leaseExpiresAt` (migrations `AddSessionOwnership` and `AddSessionNodeUrl`). No load balancer reads it:
+a node that receives a request for a session it does not own forwards it to the owner's `NODE_URL`, as
+the routing paragraph at the top of this guide describes.
 
 ### Strategy 2: Consistent Hashing
 
@@ -223,7 +352,7 @@ function getNodeForSession(sessionId: string, nodes: string[]): string {
 
 ### Strategy 3: Session Claim
 
-Each node "claims" sessions on startup and releases them on shutdown. **(Not implemented — no claim/lease logic exists in code; this is the design target.)**
+Each node "claims" sessions on startup and releases them on shutdown. This is implemented: see the claim, lease and takeover description at the top of this guide.
 
 ## 13.3 Docker Swarm Deployment
 
@@ -235,8 +364,11 @@ version: '3.8'
 services:
   openwa:
     image: ghcr.io/rmyndharis/openwa:latest
+    # Teardown takes up to 75 s with every datastore on; raise this by the amount SHUTDOWN_DELAY_MS or
+    # WEBHOOK_SHUTDOWN_DRAIN_MS exceeds its default, or the 10 s default kills the task mid-teardown.
+    stop_grace_period: 90s
     deploy:
-      replicas: 1 # MUST stay 1 until session-claim is implemented — multiple replicas on one session volume corrupt WhatsApp auth
+      replicas: 1 # MUST stay 1 until multi-replica is supported — multiple replicas on one session volume corrupt WhatsApp auth
       update_config:
         parallelism: 1
         delay: 30s
@@ -262,7 +394,9 @@ services:
       # node, which has to wait out its own previous lease). Defaults to the container hostname.
       - NODE_ID={{.Node.Hostname}}-{{.Task.Slot}}
     volumes:
-      - sessions:/app/data/sessions
+      # The whole data tree, not only sessions/: main.sqlite (API keys, audit log), baileys/,
+      # media and the generated secrets live there too, and a replaced task would lose them.
+      - openwa-data:/app/data
     networks:
       - openwa-net
     depends_on:
@@ -303,7 +437,7 @@ services:
 volumes:
   postgres-data:
   redis-data:
-  sessions:
+  openwa-data:
 
 networks:
   openwa-net:
@@ -324,12 +458,12 @@ docker service ls
 docker service ps openwa_openwa
 ```
 
-> **Do not scale the `openwa` service** (`docker service scale openwa_openwa=N`). The `sessions`
+> **Do not scale the `openwa` service** (`docker service scale openwa_openwa=N`). The `openwa-data`
 > volume above is declared with the default local driver (not `external`), so Swarm creates one per
 > node: replicas co-located on a single node share that directory and corrupt the WhatsApp auth
 > state, while replicas placed on other nodes each get a fresh empty volume and start an
 > unauthenticated engine instead. Either way the deployment breaks — see the warning at the top of
-> this guide. Scaling only becomes safe once session-claim exists.
+> this guide. Scaling only becomes safe once the gaps listed at the top of this guide are closed.
 
 ## 13.4 Kubernetes Deployment
 
@@ -386,7 +520,7 @@ metadata:
   namespace: openwa
 spec:
   serviceName: openwa-headless # must match the headless Service declared in k8s/service.yaml
-  replicas: 1 # MUST stay 1 until session-claim is implemented — see the warning at the top of this guide
+  replicas: 1 # MUST stay 1 until multi-replica is supported — see the warning at the top of this guide
   selector:
     matchLabels:
       app: openwa
@@ -395,15 +529,24 @@ spec:
       labels:
         app: openwa
     spec:
-      # OS-level containment is the second half of the plugin sandbox boundary (see docs/23-plugin-
-      # sandboxing.md). Without it a worker_thread plugin that abuses Node built-ins (fs, net) runs with
-      # the same privileges as the API and can read host files / open raw sockets outside the capability
-      # model. The shipped compose file runs the image read-only + cap_drop:ALL, and the node process
-      # runs as the non-root openwa user; the manifest below mirrors that so a k8s deploy is not
-      # silently weaker. Do NOT add runAsNonRoot: the entrypoint starts as root to chown /app/data,
-      # then drops to openwa via gosu (same as charts/openwa/values.yaml).
+      # The teardown can take up to 75 s on a clustered replica (src/common/services/shutdown-budget.ts), so
+      # Kubernetes' default grace of 30 s would SIGKILL a slow stop half way. Match the shipped chart.
+      terminationGracePeriodSeconds: 90
+      # OS-level containment is defence in depth for the plugin sandbox (see docs/30-plugin-sandboxing.md):
+      # it limits the privileges the API process holds, not what a plugin inside that process can reach.
+      # Without it the API process, and every plugin loaded into it, keeps whatever the container runtime
+      # grants by default, so a plugin that abuses Node built-ins (fs, net) can read host files / open raw
+      # sockets outside the capability model. The shipped compose file runs the image read-only +
+      # cap_drop:ALL, and the node process runs as the non-root openwa user; the manifest below mirrors
+      # that so a k8s deploy is not silently weaker. By default the entrypoint starts as root to chown
+      # /app/data, then drops to openwa (uid/gid 997) via gosu. To run non-root from the start instead,
+      # add runAsNonRoot: true, runAsUser: 997 and runAsGroup: 997 here and remove the capabilities `add`
+      # list below; the entrypoint then skips the chown and the drop (see podSecurityContext in
+      # charts/openwa/values.yaml). fsGroup makes the volume writable by openwa in either mode;
+      # OnRootMismatch re-owns it only when its root is wrong, not every file on every mount.
       securityContext:
-        fsGroup: 1000
+        fsGroup: 997
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: openwa
           image: ghcr.io/rmyndharis/openwa:latest
@@ -433,8 +576,8 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ['ALL']
-              # Only for the root entrypoint's chown and the gosu privilege drop.
-              add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETGID', 'SETUID']
+              # The root entrypoint's chown, the gosu privilege drop, and init forwarding signals after it.
+              add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'KILL', 'SETGID', 'SETUID']
           resources:
             requests:
               memory: '512Mi'
@@ -447,18 +590,31 @@ spec:
               mountPath: /app/data
             - name: tmp
               mountPath: /tmp
+          # Same probes as charts/openwa/templates/statefulset.yaml. The startupProbe holds liveness
+          # off during boot (migrations, connect retry, plugin load, backfills), and every timeoutSeconds is
+          # explicit because the 1s kubelet default is shorter than /ready's 3s database bound.
+          startupProbe:
+            httpGet:
+              path: /api/health/live
+              port: 2785
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
           livenessProbe:
             httpGet:
-              path: /api/health
+              path: /api/health/live
               port: 2785
             initialDelaySeconds: 30
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           readinessProbe:
             httpGet:
               path: /api/health/ready
               port: 2785
             initialDelaySeconds: 10
             periodSeconds: 5
+            timeoutSeconds: 5
       volumes:
         - name: tmp
           emptyDir: {}
@@ -515,6 +671,9 @@ metadata:
     nginx.ingress.kubernetes.io/affinity: 'cookie'
     nginx.ingress.kubernetes.io/session-cookie-name: 'openwa-session'
     nginx.ingress.kubernetes.io/session-cookie-max-age: '172800'
+    # ingress-nginx refuses a request body over 1m by default, which base64 media sends exceed.
+    # Keep this at or above BODY_SIZE_LIMIT (25mb by default).
+    nginx.ingress.kubernetes.io/proxy-body-size: '25m'
 spec:
   ingressClassName: nginx
   rules:
@@ -541,6 +700,9 @@ already encodes the `replicaCount: 1` constraint below; prefer it over hand-appl
 raw manifests here stay for operators who do not use Helm.
 
 ```bash
+# Apply the namespace first: a directory is applied in file-name order, and the other files name it
+kubectl apply -f k8s/namespace.yaml
+
 # Apply all manifests
 kubectl apply -f k8s/
 
@@ -609,6 +771,10 @@ server {
     listen 80;
     server_name openwa.example.com;
 
+    # nginx refuses a request body over 1m by default, below the 25mb OpenWA itself accepts
+    # (BODY_SIZE_LIMIT), so base64 media sends would answer 413 before reaching a node.
+    client_max_body_size 25m;
+
     location / {
         proxy_pass http://openwa;
         proxy_http_version 1.1;
@@ -646,7 +812,24 @@ server {
 The replica count stays at **1** (see 13.3 and 13.4), so the only levers available today are
 **vertical** — adjust the `resources` limits/reservations in the manifests above — or run a second
 single-instance deployment with its own session volume and split sessions between them. Horizontal
-`scale up` / `scale down` becomes an option only once session-claim is implemented.
+`scale up` / `scale down` becomes an option only once the gaps listed at the top of this guide are closed.
+
+On one Docker daemon, the built-in datastores Dashboard > Infrastructure starts are shared, not per
+instance: their container names (`openwa-postgres`, `openwa-redis`, `openwa-minio`), their volumes and
+the `openwa-network` network are fixed, so a second instance that turns on Use Built-in attaches to the
+first instance's container and data. Let at most one instance on a daemon use them, and point the
+others at datastores of their own with their Use Built-in toggles off.
+
+Each instance finds a bundled container by its `com.openwa.service` label anywhere on the daemon. Its
+status reads a running one as the datastore it uses whenever its own host for that datastore is spelled
+like the bundled one: `postgres`, `redis`, `minio` or the container name, in any letter case, with or
+without a trailing dot. A dashboard restart that then switches that datastore off or to another host
+stops the first container on the daemon with that label, which can be the other instance's. So give the
+other instances' datastores host names of their own and no `com.openwa.*` labels; a second copy of the
+shipped compose file needs its own project name and container names, and its app must reach its
+datastores under names other than `postgres`, `redis` and `minio`. An instance set up that way whose
+`*_BUILTIN` flags are not `true` leaves the other instance's containers running: its dashboard counts
+a container OpenWA created as its own only beside its own flag, and asks to stop none of them.
 
 | Metric                            | Threshold  | Action                                                                                                     |
 | --------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------- |

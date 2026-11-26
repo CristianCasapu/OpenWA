@@ -40,6 +40,7 @@ openwa/
   "compilerOptions": {
     "module": "nodenext",
     "moduleResolution": "nodenext",
+    "esModuleInterop": true,
     "target": "ES2023",
     "rootDir": ".",
     "outDir": "./dist",
@@ -47,13 +48,8 @@ openwa/
     "declaration": true,
     "emitDecoratorMetadata": true,
     "experimentalDecorators": true,
-    "strictNullChecks": true,
-    "noImplicitAny": true,
-    "strictBindCallApply": true,
-    "noFallthroughCasesInSwitch": true,
-    "strictPropertyInitialization": false,
-    "strictFunctionTypes": false,
-    "useUnknownInCatchVariables": false
+    "strict": true,
+    "noFallthroughCasesInSwitch": true
   },
   "include": ["src", "test"],
   "exclude": ["node_modules", "dist", "dashboard"]
@@ -61,9 +57,9 @@ openwa/
 ```
 
 There are **no path aliases** — no `baseUrl`, no `paths`. Import with relative paths
-(`../common/services/logger.service`), not `@/…`. Under TypeScript 6 the strict family defaults on,
-so the three `false` entries above are deliberate opt-outs pending their own migrations
-(`strictPropertyInitialization` alone flags around 260 TypeORM entity properties). `types` must be
+(`../common/services/logger.service`), not `@/…`. The whole strict family is on, with no opt-outs,
+so entity and DTO properties the framework populates carry a definite-assignment `!`
+(`name!: string;`), since no constructor assigns them. `types` must be
 listed explicitly because TypeScript 6 no longer auto-includes every `@types` package.
 
 ### ESLint Configuration
@@ -114,11 +110,11 @@ let messageCount = 0;
 const MAX_RETRY_COUNT = 3;
 const DEFAULT_TIMEOUT = 30000;
 
-// Enums: PascalCase with PascalCase values
+// Enums: PascalCase name with UPPER_SNAKE_CASE values
 enum SessionStatus {
-  Created = 'created',
-  Ready = 'ready',
-  Disconnected = 'disconnected',
+  CREATED = 'created',
+  READY = 'ready',
+  DISCONNECTED = 'disconnected',
 }
 ```
 
@@ -148,7 +144,7 @@ export class ExampleModule {}
 
 ```typescript
 // modules/example/example.controller.ts
-import { Controller, Get, Post, Body, Headers, Param, Delete, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Delete, HttpCode, HttpStatus } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { ExampleService } from './example.service';
 import { CreateExampleDto } from './dto/create-example.dto';
@@ -163,11 +159,8 @@ export class ExampleController {
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Create example' })
   @ApiResponse({ status: 201, type: ExampleResponseDto })
-  async create(
-    @Body() dto: CreateExampleDto,
-    @Headers('x-request-id') requestId?: string,
-  ): Promise<ExampleResponseDto> {
-    return this.exampleService.create(dto, { requestId });
+  async create(@Body() dto: CreateExampleDto): Promise<ExampleResponseDto> {
+    return this.exampleService.create(dto);
   }
 
   @Get(':id')
@@ -213,7 +206,8 @@ export class ExampleService {
 
 ```typescript
 // modules/example/example.service.ts
-import { Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { createLogger } from '../../common/services/logger.service';
 import { ExampleRepository } from './example.repository';
 import { CreateExampleDto } from './dto/create-example.dto';
 import { Example } from './entities/example.entity';
@@ -224,8 +218,8 @@ export class ExampleService {
 
   constructor(private readonly repository: ExampleRepository) {}
 
-  async create(dto: CreateExampleDto, context?: { requestId?: string }): Promise<Example> {
-    this.logger.log(`Creating example: ${dto.name}`, context);
+  async create(dto: CreateExampleDto): Promise<Example> {
+    this.logger.log(`Creating example: ${dto.name}`);
 
     const example = this.repository.create(dto);
     return this.repository.save(example);
@@ -261,7 +255,7 @@ export class CreateExampleDto {
   @ApiProperty({ description: 'Example name', example: 'My Example' })
   @IsString()
   @MaxLength(100)
-  name: string;
+  name!: string;
 
   @ApiPropertyOptional({ description: 'Optional description' })
   @IsOptional()
@@ -280,8 +274,10 @@ export class CreateExampleDto {
 
 `@Global()` makes a module's exported providers injectable everywhere without an import, which is
 convenient exactly until two modules both assume they own a name and the injector silently picks
-one. The sanctioned set is therefore frozen at these ten — every one of them a cross-cutting
-concern that nearly every module would otherwise have to import:
+one. The sanctioned set is therefore frozen at these eleven — ten of them cross-cutting
+concerns that nearly every module would otherwise have to import, and `SearchModule`, which is global
+only so that the tool registry can take `SearchService` as an optional dependency without importing a
+module that `SEARCH_ENABLED=false` leaves out:
 
 | Module             | Path                                         | Why it is global                                      |
 | ------------------ | -------------------------------------------- | ----------------------------------------------------- |
@@ -295,8 +291,9 @@ concern that nearly every module would otherwise have to import:
 | `StorageModule`    | `src/common/storage/storage.module.ts`       | File/media storage used across modules                |
 | `LoggerModule`     | `src/common/services/logger.module.ts`       | The logger is needed literally everywhere             |
 | `AgentToolsModule` | `src/core/agent-tools/agent-tools.module.ts` | The tool registry is shared by MCP and the REST layer |
+| `SearchModule`     | `src/modules/search/search.module.ts`        | Optional `SearchService` for the MessageSearch tool   |
 
-Do not add an eleventh. A new global needs an ADR-level justification — written down and reviewed
+Do not add a twelfth. A new global needs an ADR-level justification — written down and reviewed
 with the same weight as an architecture decision record — because the cost (implicit coupling,
 order-dependent provider resolution, tests that pass only because the whole app booted) is paid by
 every future module, not by the one that opts out of an explicit `imports` entry. The default for a
@@ -306,47 +303,24 @@ new module is the standard template above: declare `exports` and let consumers `
 
 ### Branch Strategy
 
-```mermaid
-gitGraph
-    commit id: "initial"
-    branch develop
-    commit id: "setup"
-    branch feature/session-api
-    commit id: "session controller"
-    commit id: "session service"
-    checkout develop
-    merge feature/session-api
-    branch feature/webhook
-    commit id: "webhook impl"
-    checkout develop
-    merge feature/webhook
-    checkout main
-    merge develop tag: "v1.0.0"
-    checkout develop
-    branch hotfix/bug-fix
-    commit id: "fix bug"
-    checkout main
-    merge hotfix/bug-fix tag: "v1.0.1"
-    checkout develop
-    merge hotfix/bug-fix
-```
+`main` is the only long-lived branch. Each change is made on a short-lived branch cut from `main`,
+opened as a pull request against `main`, and merged with a merge commit once CI passes. Releases are
+tagged from `main`; see [15.7 Cutting a Release](./15-project-roadmap.md#157-cutting-a-release).
 
 ### Branch Naming
 
 ```
-main            # Production-ready code
-develop         # Integration branch
-feature/*       # New features
-bugfix/*        # Bug fixes
-hotfix/*        # Production hotfixes
-release/*       # Release preparation
+fix/*       # Bug fixes
+feat/*      # New features
+docs/*      # Documentation only
+chore/*     # Tooling, dependencies, release housekeeping
+refactor/*  # Restructuring without a behavior change
+test/*      # Tests only
 
 Examples:
-feature/session-management
-feature/webhook-retry
-bugfix/qr-code-timeout
-hotfix/security-patch
-release/1.0.0
+fix/qr-code-timeout
+feat/webhook-retry
+docs/update-api-reference
 ```
 
 ### Commit Message Convention
@@ -457,8 +431,9 @@ describe('resolveReconnectConfig', () => {
 // test/app.e2e-spec.ts
 import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
-import * as request from 'supertest';
+import request from 'supertest';
 import { AppModule } from '../src/app.module';
+import { applyGlobalValidation } from '../src/config/app-validation';
 
 describe('App (e2e)', () => {
   let app: INestApplication;
@@ -469,6 +444,7 @@ describe('App (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    applyGlobalValidation(app);
     await app.init();
   });
 
@@ -563,7 +539,11 @@ export class SessionController {
 
 There is **no custom exception base class and no global exception filter**. Handlers throw NestJS's
 built-in HTTP exceptions and NestJS's own `BaseExceptionFilter` renders them, so responses carry the
-framework default shape `{ statusCode, message, error }`.
+framework default shape `{ statusCode, message, error? }`. The `error` field is optional: DTO validation
+with detail disabled (the production default) returns `{ statusCode: 400, message: "Bad Request" }`
+without it. The `ErrorResponse` schema in `openapi.json` lists the other bodies that omit it. A handler
+that throws a built-in exception with an object body sends that object unchanged: the readiness probe's
+`503` is `{ status, details }`, with no `statusCode` or `message`.
 
 ```typescript
 throw new BadRequestException('Session is not started');
@@ -576,18 +556,27 @@ Where a failure mode recurs across engines, `src/common/errors/` defines a named
 the NestJS exception carrying the right status, so throwing it from an adapter maps to the intended
 HTTP code with no filter involved:
 
-| Error                                                                                        | Extends                        | Status |
-| -------------------------------------------------------------------------------------------- | ------------------------------ | ------ |
-| `EngineNotSupportedError`                                                                    | `NotImplementedException`      | 501    |
-| `ChannelMediaNotSupportedError`                                                              | `NotImplementedException`      | 501    |
-| `EngineNotReadyError`                                                                        | `ConflictException`            | 409    |
-| `EngineRefusedError`                                                                         | `ForbiddenException`           | 403    |
-| `EngineTransportError`                                                                       | `ServiceUnavailableException`  | 503    |
-| `ChatLabelsUnsupportedError`                                                                 | `UnprocessableEntityException` | 422    |
-| `CallNotFoundError` / `ChannelNotFoundError` / `GroupNotFoundError` / `MessageNotFoundError` | `NotFoundException`            | 404    |
+| Error                                                                                                               | Extends                        | Status |
+| ------------------------------------------------------------------------------------------------------------------- | ------------------------------ | ------ |
+| `EngineNotSupportedError`                                                                                           | `NotImplementedException`      | 501    |
+| `ChannelMediaNotSupportedError`                                                                                     | `NotImplementedException`      | 501    |
+| `EngineNotReadyError`                                                                                               | `ConflictException`            | 409    |
+| `EnginePageReloadingError`                                                                                          | `EngineNotReadyError`          | 409    |
+| `EngineRefusedError`                                                                                                | `ForbiddenException`           | 403    |
+| `EngineTransportError`                                                                                              | `ServiceUnavailableException`  | 503    |
+| `ChatLabelsUnsupportedError`                                                                                        | `UnprocessableEntityException` | 422    |
+| `CallNotFoundError` / `ChannelNotFoundError` / `GroupNotFoundError` / `LabelNotFoundError` / `MessageNotFoundError` | `NotFoundException`            | 404    |
+| `InvalidInviteCodeError` / `RecipientUnreachableError`                                                              | `BadRequestException`          | 400    |
+| `EnginePageError`                                                                                                   | `InternalServerErrorException` | 500    |
+| `RecipientLookupUnansweredError`                                                                                    | `EnginePageError`              | 500    |
+| `EngineNotSentError` / `EngineThrottledError`                                                                       | `EngineTransportError`         | 503    |
 
-Add a new one only when the condition is engine-agnostic and recurs; a one-off stays an inline
-`throw new BadRequestException(...)`.
+`EnginePageReloadingError` is the not-ready `409` a whatsapp-web.js request gets while WhatsApp Web reloads its page; its
+body carries `code` `ENGINE_PAGE_RELOADING` and `retryAfterSeconds`, and the request is safe to repeat.
+
+`src/common/errors/` holds the full set; `LidNotMappedError` there is the one plain `Error`, which engines
+throw for a caller to catch, and it carries no status. Add a new one only when the condition is
+engine-agnostic and recurs; a one-off stays an inline `throw new BadRequestException(...)`.
 
 > Do not introduce a response envelope. A `ResponseInterceptor`/`HttpExceptionFilter` pair that
 > wrapped every payload in `{ success, data, meta }` was written once, never registered, and has
@@ -599,9 +588,12 @@ Add a new one only when the condition is engine-agnostic and recurs; a one-off s
 
 ### Prerequisites
 
+The shipped `better-sqlite3` Linux x64/arm64 glibc prebuild requires glibc 2.34+. Use a newer host (Ubuntu 22.04+, Debian 12+, RHEL 9+) or the published Docker image on an older host. `npm rebuild better-sqlite3 --build-from-source` does not help while the prebuild exists: the build skips it and the loader prefers that prebuild. See [startup troubleshooting](./12-troubleshooting-faq.md#issue-source-install-fails-with-a-glibc_2xx-not-found-error).
+
 ```bash
 # Required
-- Node.js 22 LTS
+- Node.js 22.19 or newer (22 LTS); the dashboard unit tests need 22.22.2+ on 22, 24.15+ on 24 or 26+ (jsdom)
+- glibc 2.34+ for Linux glibc source installs on x64/arm64 (including PostgreSQL deployments)
 - npm 10+
 - Docker & Docker Compose
 - Git
@@ -657,7 +649,12 @@ docker compose --profile full up -d
 
 A profile only starts the extra containers. Point OpenWA at them first, from Dashboard >
 Infrastructure or with the `.env` variables listed under Production Deployment in the README;
-otherwise it stays on SQLite and local storage.
+otherwise it stays on SQLite and local storage. The dashboard's built-in storage option creates its
+own `openwa-minio` container, so do not also start the `minio` or `full` profile for it. The same goes
+for built-in PostgreSQL and Redis: each built-in option creates its own container, and the compose
+profiles are for the manual `.env` route. The compose `minio` service starts only once
+`S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` are set in the `.env` next to `docker-compose.yml`; if it
+was already started without them, run `docker rm -f openwa-minio` before you enable built-in storage.
 
 ### VS Code Extensions
 
@@ -700,33 +697,39 @@ OpenWA supports multiple infrastructure configurations. Choose based on your nee
 #### Minimal Profile (Development / Single Session)
 
 ```bash
+# Keys the dashboard manages (Dashboard > Infrastructure) are commented out with their defaults:
+# an uncommented key in .env pins that value over the one the dashboard saves (see the header of
+# `.env.example`). Uncomment only what you intend to manage by hand.
+
 # Application
 NODE_ENV=development
 PORT=2785
 LOG_LEVEL=debug
 
 # Database: SQLite (zero config)
-DATABASE_TYPE=sqlite
-DATABASE_NAME=./data/openwa.sqlite
-DATABASE_SYNCHRONIZE=true
+# DATABASE_TYPE=sqlite
+# DATABASE_NAME=./data/openwa.sqlite
+# SQLite runs migrations by default. DATABASE_SYNCHRONIZE=true is SQLite-only: PostgreSQL refuses it
+# at boot, so an uncommented true here stops a later switch to PostgreSQL in the dashboard from booting.
+# DATABASE_SYNCHRONIZE=false
 
 # Storage: Local filesystem
-STORAGE_TYPE=local
-STORAGE_LOCAL_PATH=./data/media
+# STORAGE_TYPE=local
+# STORAGE_LOCAL_PATH=./data/media
 
 # Redis and queue disabled by default
-REDIS_ENABLED=false
-QUEUE_ENABLED=false
+# REDIS_ENABLED=false
+# QUEUE_ENABLED=false
 
 # Optional: seed a known admin key. If omitted, OpenWA generates a random key and writes data/.api-key.
 API_MASTER_KEY=
 
 # Session
-SESSION_DATA_PATH=./data/sessions
+# SESSION_DATA_PATH=./data/sessions
 
 # Engine: whatsapp-web.js = Chromium-based; baileys = browser-free WebSocket
-ENGINE_TYPE=whatsapp-web.js
-PUPPETEER_HEADLESS=true
+# ENGINE_TYPE=whatsapp-web.js
+# PUPPETEER_HEADLESS=true
 
 # Swagger defaults ON outside production and OFF under NODE_ENV=production.
 # Set it explicitly to force either way.
@@ -736,43 +739,52 @@ ENABLE_SWAGGER=true
 #### Standard Profile (Production / Multi-Session)
 
 ```bash
+# Keys the dashboard manages (Dashboard > Infrastructure) are commented out with the values this
+# profile uses; set the ones that differ from the defaults (PostgreSQL, Redis, the queue, /app/data
+# paths) there. An uncommented key in .env pins that value over the one the dashboard saves (see the
+# header of `.env.example`). Uncomment only what you intend to manage by hand.
+
 # Application
 NODE_ENV=production
 PORT=2785
 LOG_LEVEL=info
 
 # Database: PostgreSQL
-DATABASE_TYPE=postgres
-DATABASE_HOST=postgres
-DATABASE_PORT=5432
-DATABASE_USERNAME=openwa
-DATABASE_PASSWORD=<set-a-strong-password>
-DATABASE_NAME=openwa
+# DATABASE_TYPE=postgres
+# DATABASE_HOST=postgres
+# DATABASE_PORT=5432
+# DATABASE_USERNAME=openwa
+# DATABASE_PASSWORD=<set-a-strong-password>
+# DATABASE_NAME=openwa
 DATABASE_SYNCHRONIZE=false
-DATABASE_POOL_SIZE=10
+# DATABASE_POOL_SIZE=10
 
 # Storage: Local filesystem
-STORAGE_TYPE=local
-STORAGE_LOCAL_PATH=/app/data/media
+# STORAGE_TYPE=local
+# STORAGE_LOCAL_PATH=/app/data/media
 
 # Cache: Redis
-REDIS_ENABLED=true
-REDIS_HOST=redis
-REDIS_PORT=6379
-QUEUE_ENABLED=true
+# REDIS_ENABLED=true
+# REDIS_HOST=redis
+# REDIS_PORT=6379
+# QUEUE_ENABLED=true
 
 # Security
-API_MASTER_KEY=<set-a-strong-initial-admin-key>
-API_KEY_PEPPER=<optional-hash-pepper>
+# First-boot seed for the initial ADMIN key, ignored once any key exists. Leave it unset to
+# generate a random key into data/.api-key, or set one generated with: openssl rand -base64 32
+# API_MASTER_KEY=
+# Optional HMAC pepper so a DB leak alone can't precompute key hashes. Generate a random value
+# (openssl rand -base64 32); setting or changing it invalidates every API key issued before.
+# API_KEY_PEPPER=
 CORS_ORIGINS=https://dashboard.example.com
 
 # Session
-SESSION_DATA_PATH=/app/data/sessions
+# SESSION_DATA_PATH=/app/data/sessions
 
 # Engine
-ENGINE_TYPE=whatsapp-web.js
-PUPPETEER_HEADLESS=true
-PUPPETEER_ARGS=--no-sandbox,--disable-setuid-sandbox,--disable-dev-shm-usage,--disable-gpu
+# ENGINE_TYPE=whatsapp-web.js
+# PUPPETEER_HEADLESS=true
+# PUPPETEER_ARGS=--no-sandbox,--disable-setuid-sandbox,--disable-dev-shm-usage,--disable-gpu
 ENABLE_SWAGGER=false
 ```
 
@@ -814,28 +826,22 @@ ENABLE_SWAGGER=false
 
 ```typescript
 // Use createLogger from the shared LoggerService, not console.*
-import { Inject, Scope } from '@nestjs/common';
-import { REQUEST } from '@nestjs/core';
-import { Request } from 'express';
+import { Injectable } from '@nestjs/common';
 import { createLogger } from '../common/services/logger.service';
 
-@Injectable({ scope: Scope.REQUEST })
+@Injectable()
 export class MyService {
   private readonly logger = createLogger('MyService');
 
-  constructor(@Inject(REQUEST) private readonly request: Request) {}
-
   async doSomething(id: string): Promise<void> {
-    // Log entry with context
-    const requestId = this.request?.requestId;
-    this.logger.log(`Processing item`, { id, requestId });
+    this.logger.log('Processing item', { id });
 
     try {
       await this.process(id);
-      this.logger.log(`Item processed successfully`, { id, requestId });
+      this.logger.log('Item processed successfully', { id });
     } catch (error) {
       // Log error with full stack
-      this.logger.error(`Failed to process item`, error.stack, { id, requestId });
+      this.logger.error('Failed to process item', error instanceof Error ? error.stack : String(error), { id });
       throw error;
     }
   }
@@ -843,43 +849,17 @@ export class MyService {
 ```
 
 > [!NOTE]
-> Propagate `X-Request-ID` from controller to service and include it in all logs for easier cross-component tracing.
+> LoggerService stamps the request ID on every log line on its own (it reads it through `getRequestId()`). Do
+> not pass `X-Request-ID` from controller to service, and do not make a provider request-scoped to reach it;
+> call `getRequestId()` from `common/services/request-context` when code needs the value.
 
-### Request ID Interceptor (Optional)
+### Request ID
 
-Use an interceptor to ensure every request has a `requestId` and propagate it to the response header.
-
-```typescript
-// common/interceptors/request-id.interceptor.ts
-import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nestjs/common';
-import { Observable } from 'rxjs';
-
-@Injectable()
-export class RequestIdInterceptor implements NestInterceptor {
-  intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
-    const request = context.switchToHttp().getRequest();
-    const response = context.switchToHttp().getResponse();
-
-    const requestId = request.headers['x-request-id'] || `req_${Date.now()}`;
-    request.requestId = requestId;
-    response.setHeader('X-Request-ID', requestId);
-
-    return next.handle();
-  }
-}
-```
-
-```typescript
-// main.ts
-async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
-  app.useGlobalInterceptors(new RequestIdInterceptor());
-  await app.listen(3000);
-}
-```
-
-> [!NOTE]
-> If you use `REQUEST` injection in a service, make sure the provider is **request-scoped** (`@Injectable({ scope: Scope.REQUEST })`) so requestId does not get mixed across requests.
+`requestContextMiddleware` (`src/common/middleware/request-context.middleware.ts`, registered in
+`src/configure-app.ts`) gives every request an ID. It keeps a client `X-Request-ID` only when it matches
+`^[A-Za-z0-9-]{1,128}$` and otherwise generates a UUID, echoes it on the `X-Request-ID` response header,
+and runs the request inside AsyncLocalStorage (`runWithRequestId`), so `getRequestId()`, every log line
+and every audit row carry it. There is no request-ID interceptor.
 
 ### Debug WhatsApp Engine
 
@@ -957,21 +937,10 @@ const sessions = await sessionRepo
 
 ### Caching Strategy
 
-```typescript
-// CacheService exposes typed helpers; prefer those over ad hoc string keys in feature code.
-@Injectable()
-export class SessionStatsService {
-  constructor(private readonly cache: CacheService) {}
-
-  async getCachedStats(): Promise<SessionStats | null> {
-    return this.cache.getSessionsStats();
-  }
-
-  async updateCachedStats(stats: SessionStats): Promise<void> {
-    await this.cache.setSessionsStats(stats);
-  }
-}
-```
+Memoize a hot, expensive read in-process with a TTL, as `StatsService` does for its aggregate
+responses (`STATS_CACHE_TTL_MS`, default 30000; `0` disables the memo). Each finished computation also drops the entries that have expired, including those of deleted sessions nobody asks for again. `CacheService` is an optional
+Redis client that stores no values and only answers `isAvailable()` for the infra status probe, so no
+request path reads from it (see [3.13.3 Cache Service](./03-system-architecture.md#3133-cache-service)).
 
 ### Async Operations
 
@@ -984,11 +953,11 @@ const contact3 = await getContact('id3');
 // ✅ Good: Parallel execution
 const [contact1, contact2, contact3] = await Promise.all([getContact('id1'), getContact('id2'), getContact('id3')]);
 
-// ✅ Good: Batch processing with concurrency limit
-import pLimit from 'p-limit';
+// ✅ Good: Batch processing with concurrency limit (the repo's own gate, no extra dependency)
+import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
 
-const limit = pLimit(5); // Max 5 concurrent
-const results = await Promise.all(chatIds.map(id => limit(() => sendMessage(id, text))));
+const gate = new ConcurrencyLimiter(5); // Max 5 concurrent
+const results = await Promise.all(chatIds.map(id => gate.run(() => sendMessage(id, text))));
 ```
 
 ### Memory Management
@@ -1017,8 +986,7 @@ export class EngineTeardownService {
 
 ### WhatsApp Engine Issues
 
-```markdown
-## QR Code Not Generated
+#### QR Code Not Generated
 
 **Symptom:** Session stuck in 'initializing' status
 
@@ -1026,7 +994,7 @@ export class EngineTeardownService {
 
 1. **Chrome/Puppeteer issue**
    - Ensure Chrome for Testing is installed: `ls /usr/local/bin/puppeteer-chrome`
-   - Check Puppeteer args: `--no-sandbox --disable-setuid-sandbox`
+   - Check Puppeteer args (`PUPPETEER_ARGS`); the default is `--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage --disable-gpu`
 
 2. **Previous session data corrupted**
    - Clear the stored auth/session data for the session under `data/sessions`
@@ -1035,7 +1003,7 @@ export class EngineTeardownService {
 3. **WhatsApp rate limit**
    - Wait 5-10 minutes before retrying
 
-## Session Disconnects Randomly
+#### Session Disconnects Randomly
 
 **Causes & Solutions:**
 
@@ -1050,75 +1018,55 @@ export class EngineTeardownService {
 3. **WhatsApp detected automation**
    - Add random delays between messages
    - Avoid sending too many messages quickly
-```
 
 ### Database Issues
 
-````markdown
-## Connection Pool Exhausted
+#### Connection Pool Exhausted
 
 **Symptom:** "too many clients already" error
 
 **Solution:**
 
-```typescript
-// config/typeorm.config.ts
-{
-  type: 'postgres',
-  // Limit pool size
-  extra: {
-    max: 20, // Default is 10
-    connectionTimeoutMillis: 5000,
-    idleTimeoutMillis: 30000,
-  },
-}
-```
-````
+Set `DATABASE_POOL_SIZE` in `.env` (default 10). It becomes the pool `max` of the PostgreSQL data
+connection, both in the app and in the migration CLI. Keep the pool size times the number of
+replicas below the server's `max_connections`. See
+[12 - Troubleshooting](./12-troubleshooting-faq.md#issue-slow-api-response) for the related
+timeouts.
 
-## Migration Fails
+#### Migration Fails
 
 **Symptom:** "relation already exists" error
 
 **Solution:**
 
 ```bash
-# Check migration status
+# Check migration status: the failed migration is still listed as pending
 npm run migration:show
-
-# Revert last migration
-npm run migration:revert
-
-# Regenerate migration
-npm run migration:generate --name=FixMigration
 ```
 
-````
+A failed migration is not recorded: the run executes in one transaction on SQLite and PostgreSQL, so
+the failure rolls back that migration and the rest of the same run, and there is nothing to revert.
+Do not run `migration:revert` for it: that runs the `down()` of the newest migration that succeeded,
+a downgrade step ([14.6](./14-migration-guide.md#146-rollback-procedures)) that can delete data.
+Fix the failing migration by hand so it skips what already exists, as the idempotent migrations
+in `src/database/migrations/` do, and run `npm run migration:run` again. Do not regenerate it with
+`migration:generate`: on PostgreSQL the command stops before it writes anything (the generated
+`messages.body_ts` column sends TypeORM to a `typeorm_metadata` table no migration creates), and on
+SQLite it writes the known table-rebuild drift pinned in `migration-drift.spec.ts`, in SQLite DDL
+that the PostgreSQL boot would then run.
 
 ### TypeScript/NestJS Issues
 
-```markdown
-## Circular Dependency
+#### Circular Dependency
 
-**Symptom:** "Cannot read property 'X' of undefined"
+**Symptom:** "Nest can't resolve dependencies" or an undefined injected provider at startup
 
-**Solution:**
-```typescript
-// Use forwardRef for circular deps
-@Module({
-  imports: [
-    forwardRef(() => SessionModule),
-  ],
-})
-export class WebhookModule {}
+**Solution:** this codebase does not use `forwardRef`. Break the cycle by moving the shared piece into
+a lower module that both sides import (for example the global `EngineModule`'s `EngineRegistry`), or
+by one-directional delegation, as `SessionService` does to `SessionEngineLifecycle` (see the class
+comment on `SessionService` in `src/modules/session/session.service.ts`).
 
-// In service
-constructor(
-  @Inject(forwardRef(() => SessionService))
-  private readonly sessionService: SessionService,
-) {}
-````
-
-## DI Token Not Found
+#### DI Token Not Found
 
 **Symptom:** "Nest can't resolve dependencies"
 
@@ -1128,17 +1076,15 @@ constructor(
 - Check if module is imported where needed
 - Use @Injectable() decorator on services
 
-````
-
 ### Docker Issues
 
-```markdown
-## Container Keeps Restarting
+#### Container Keeps Restarting
 
 **Check logs:**
+
 ```bash
 docker compose logs openwa-api --tail 100
-````
+```
 
 **Common causes:**
 
@@ -1146,7 +1092,7 @@ docker compose logs openwa-api --tail 100
 2. Database not ready (use depends_on + healthcheck)
 3. Port already in use
 
-## Chrome Crashes in Docker
+#### Chrome Crashes in Docker
 
 **Solution:**
 
@@ -1163,23 +1109,21 @@ services:
     shm_size: '2gb'
 ```
 
-````
-
 ## 8.12 Contributing Guide
 
 ### Getting Started
 
 ```markdown
 1. Fork the repository
-2. Create feature branch: `git checkout -b feature/amazing-feature`
+2. Create feature branch: `git checkout -b feat/amazing-feature`
 3. Make changes following our coding standards
 4. Write/update tests
 5. Run linter: `npm run lint`
 6. Run tests: `npm test`
 7. Commit: `git commit -m 'feat(scope): add amazing feature'`
-8. Push: `git push origin feature/amazing-feature`
+8. Push: `git push origin feat/amazing-feature`
 9. Open Pull Request
-````
+```
 
 ### Code Review Checklist
 

@@ -1,15 +1,19 @@
 import { Injectable, NotFoundException, BadRequestException, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { FindManyOptions, In, LessThan, Repository } from 'typeorm';
+import { EntityManager, FindManyOptions, In, IsNull, LessThan, MoreThan, Not, Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Webhook } from './entities/webhook.entity';
 import { WebhookDeliveryFailure } from './entities/webhook-delivery-failure.entity';
 import { Session } from '../session/entities/session.entity';
 import { CreateWebhookDto, UpdateWebhookDto } from './dto';
 import { createLogger } from '../../common/services/logger.service';
+import { WEBHOOK_PRUNE_SHUTDOWN_WAIT_MS } from '../../common/services/shutdown-budget';
 import { resolveSessionScope } from '../../common/security/session-scope';
+import { pruneInBatches } from '../../common/utils/batched-prune';
+import { startGuardedInterval } from '../../common/utils/guarded-interval';
 import { ListOptions, resolveListWindow } from '../../common/utils/paginate';
-import { generateIdempotencyKey, generateDeliveryId } from './utils/idempotency.util';
+import { generateDeliveryId } from './utils/idempotency.util';
+import { buildDeliveryHeaders } from './utils/deliver-once';
 import {
   assertSafeFetchUrl,
   withSafeFetch,
@@ -18,11 +22,12 @@ import {
   SSRF_BLOCKED_CLIENT_MESSAGE,
   redactSsrfError,
 } from '../../common/security/ssrf-guard';
-import { WebhookDeliveryService, WebhookPayload } from './webhook-delivery.service';
+import { PreparedWebhookDelivery, WebhookDeliveryService, WebhookPayload } from './webhook-delivery.service';
 
 // Delivery-engine types (payload and queue job shapes) live on WebhookDeliveryService; re-exported
 // here so existing importers (the queue processor) keep a single stable path.
-export type { WebhookPayload, WebhookJobData } from './webhook-delivery.service';
+export type { WebhookPayload, WebhookJobData, PreparedWebhookDelivery } from './webhook-delivery.service';
+export type { OutboxOpenRow } from './webhook-outbox.service';
 
 /**
  * Upper bound on how many webhooks one session can register. One inbound event fans out to EVERY
@@ -37,10 +42,14 @@ const DEFAULT_WEBHOOK_MAX_PER_SESSION = 16;
  * listing/retention. Event delivery itself (fan-out, queueing, retries, dead-lettering) lives on
  * WebhookDeliveryService; dispatch() here is the stable facade every event producer calls.
  */
+export { WEBHOOK_PRUNE_SHUTDOWN_WAIT_MS };
+
 @Injectable()
 export class WebhookService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger('WebhookService');
-  private cleanupTimer?: ReturnType<typeof setInterval>;
+  private stopPruneIntervals: Array<() => void> = [];
+  private readonly inFlightPrunes = new Set<Promise<void>>();
+  private stopped = false;
 
   constructor(
     @InjectRepository(Webhook, 'data')
@@ -55,45 +64,119 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Periodically prune webhook_delivery_failures older than WEBHOOK_FAILURE_RETENTION_DAYS
-   * (default 90; set <= 0 to disable). Runs once at startup, then daily. The table is an append-only
-   * log written on every terminally-failed delivery, so without this it grows without bound under a
-   * receiver outage. (Mirrors AuditService's audit-log retention.)
+   * (default 90; set <= 0 to disable). Runs once at startup, then daily. The table records every
+   * failed or unsent delivery (a later successful delivery removes its row), so without this it grows
+   * without bound under a receiver outage. (Mirrors AuditService's audit-log retention.)
    */
   onModuleInit(): void {
+    this.schedulePayloadPrune();
     const parsed = Number.parseInt(process.env.WEBHOOK_FAILURE_RETENTION_DAYS ?? '', 10);
     const retentionDays = Number.isInteger(parsed) ? Math.max(0, parsed) : 90;
     if (retentionDays <= 0) {
       this.logger.log('Webhook delivery-failure retention disabled (WEBHOOK_FAILURE_RETENTION_DAYS <= 0)');
       return;
     }
-    const runPrune = (): void => {
-      this.pruneDeliveryFailures(retentionDays)
-        .then(n => {
+    this.stopPruneIntervals.push(
+      startGuardedInterval(
+        async () => {
+          if (this.stopped) return;
+          const n = await this.trackPrune(this.pruneDeliveryFailures(retentionDays));
           if (n > 0) this.logger.log(`Pruned ${n} webhook delivery-failure(s) older than ${retentionDays} day(s)`);
-        })
-        .catch(err =>
+        },
+        24 * 60 * 60 * 1000,
+        err =>
           this.logger.error('Webhook delivery-failure cleanup failed', err instanceof Error ? err.stack : String(err)),
-        );
-    };
-    runPrune(); // prune once at startup
-    this.cleanupTimer = setInterval(runPrune, 24 * 60 * 60 * 1000);
-    this.cleanupTimer.unref?.();
+      ),
+    );
   }
 
-  onModuleDestroy(): void {
-    if (this.cleanupTimer) {
-      clearInterval(this.cleanupTimer);
+  async onModuleDestroy(): Promise<void> {
+    this.stopped = true;
+    for (const stop of this.stopPruneIntervals) stop();
+    this.stopPruneIntervals = [];
+    if (this.inFlightPrunes.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([...this.inFlightPrunes]),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, WEBHOOK_PRUNE_SHUTDOWN_WAIT_MS);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
+  private trackPrune<T>(promise: Promise<T>): Promise<T> {
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.inFlightPrunes.add(settled);
+    void settled.finally(() => this.inFlightPrunes.delete(settled));
+    return promise;
+  }
+
   /**
-   * Delete delivery-failure rows older than the retention window. Returns the number removed.
+   * Delete delivery-failure rows older than the retention window, a batch at a time. Returns the number removed.
    */
   async pruneDeliveryFailures(olderThanDays: number): Promise<number> {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - olderThanDays);
-    const result = await this.failureRepository.delete({ createdAt: LessThan(cutoff) });
-    return result.affected || 0;
+    return pruneInBatches({
+      repository: this.failureRepository,
+      where: { createdAt: LessThan(cutoff) },
+      stopped: () => this.stopped,
+    });
+  }
+
+  /**
+   * Clear the replay payload of every failure row recorded more than `olderThanHours` ago; the row
+   * itself stays for WEBHOOK_FAILURE_RETENTION_DAYS. 0 clears every stored payload. Returns the
+   * number of rows cleared.
+   */
+  async pruneDeliveryFailurePayloads(olderThanHours: number): Promise<number> {
+    const cutoff = new Date(Date.now() - olderThanHours * 60 * 60 * 1000);
+    return pruneInBatches({
+      repository: this.failureRepository,
+      where: { payload: Not(IsNull()), createdAt: LessThan(cutoff) },
+      clear: { payload: null },
+      stopped: () => this.stopped,
+    });
+  }
+
+  /**
+   * WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS bounds how long a failure row holds a whole event body.
+   * With the knob on, expired payloads are cleared at startup and then hourly. With it off (0, the
+   * default) nothing new is stored, and one startup pass clears what an earlier setting left behind,
+   * so turning the feature off also stops keeping the bodies it already stored.
+   */
+  private schedulePayloadPrune(): void {
+    const hours = this.configService.get<number>('webhook.failurePayloadRetentionHours', 0);
+    const runPrune = async (): Promise<void> => {
+      if (this.stopped) return;
+      const n = await this.trackPrune(this.pruneDeliveryFailurePayloads(hours));
+      if (n > 0) this.logger.log(`Cleared the replay payload of ${n} webhook delivery-failure(s)`);
+    };
+    if (hours > 0) {
+      this.stopPruneIntervals.push(
+        startGuardedInterval(runPrune, 60 * 60 * 1000, err =>
+          this.logger.error(
+            'Webhook delivery-failure payload cleanup failed',
+            err instanceof Error ? err.stack : String(err),
+          ),
+        ),
+      );
+    } else {
+      void runPrune().catch(err =>
+        this.logger.error(
+          'Webhook delivery-failure payload cleanup failed',
+          err instanceof Error ? err.stack : String(err),
+        ),
+      );
+    }
   }
 
   /**
@@ -157,7 +240,11 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
       retryCount: dto.retryCount ?? 3,
     });
 
-    return this.webhookRepository.save(webhook);
+    // No transaction of its own: the session can be deleted while the URL is checked, and on SQLite's single shared
+    // connection the rollback of the foreign key failure would discard what other callers wrote while it was open.
+    const saved = await this.webhookRepository.save(webhook, { transaction: false });
+    this.delivery.invalidateOptInSubscriptions(sessionId);
+    return saved;
   }
 
   async findBySession(sessionId: string): Promise<Webhook[]> {
@@ -194,17 +281,46 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
   async listDeliveryFailures(
     opts: ListOptions & { sessionId?: string } = {},
     allowedSessions?: string[] | null,
-  ): Promise<WebhookDeliveryFailure[]> {
+  ): Promise<Array<WebhookDeliveryFailure & { replayable: boolean }>> {
     const { limit, offset } = resolveListWindow(opts.limit, opts.offset);
     const sessionScope = resolveSessionScope(allowedSessions, opts.sessionId);
     if (sessionScope !== null && sessionScope.length === 0) return []; // requested session outside the key's scope
-    return this.failureRepository.find({
+    const rows = await this.failureRepository.find({
       where: sessionScope ? { sessionId: In(sessionScope) } : {},
       // A receiver outage writes a burst of failures inside one second; `id` keeps the page order total.
       order: { createdAt: 'DESC', id: 'DESC' },
       take: limit,
       skip: offset,
     });
+    // `payload` is select: false, so the page above never carries an event body. Which rows hold one
+    // is a second, id-only read; with payload retention off no row does and it matches nothing.
+    const replayable = new Set<string>();
+    const hours = this.configService.get<number>('webhook.failurePayloadRetentionHours', 0);
+    if (rows.length > 0 && hours > 0) {
+      const withPayload = await this.failureRepository.find({
+        select: { id: true },
+        where: {
+          id: In(rows.map(r => r.id)),
+          payload: Not(IsNull()),
+          attempts: MoreThan(0),
+          idempotencyKey: Not(IsNull()),
+          createdAt: MoreThan(new Date(Date.now() - hours * 60 * 60 * 1000)),
+        },
+      });
+      for (const r of withPayload) replayable.add(r.id);
+    }
+    // The redrive replays a row only to the webhook it was recorded for, in the row's own session. A disabled or
+    // unsubscribed webhook can be switched back, so its rows stay replayable; a deleted one never comes back.
+    const held = rows.filter(r => replayable.has(r.id));
+    if (held.length > 0) {
+      const owners = await this.webhookRepository.find({
+        select: { id: true, sessionId: true },
+        where: { id: In([...new Set(held.map(r => r.webhookId))]) },
+      });
+      const sessionOf = new Map(owners.map(w => [w.id, w.sessionId]));
+      for (const r of held) if (sessionOf.get(r.webhookId) !== r.sessionId) replayable.delete(r.id);
+    }
+    return rows.map(r => Object.assign(r, { replayable: replayable.has(r.id) }));
   }
 
   async findOne(sessionId: string, id: string): Promise<Webhook> {
@@ -219,37 +335,54 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
 
   async update(sessionId: string, id: string, dto: UpdateWebhookDto): Promise<Webhook> {
     const webhook = await this.findOne(sessionId, id);
+    const patch: Partial<Pick<Webhook, 'url' | 'events' | 'secret' | 'headers' | 'filters' | 'active' | 'retryCount'>> =
+      {};
 
-    if (dto.url !== undefined) {
+    // An unchanged URL is not re-validated: every edit re-sends it, so a webhook whose host stopped
+    // resolving or became SSRF-blocked could not otherwise be deactivated or re-filtered. Delivery
+    // still checks the URL on every send.
+    if (dto.url !== undefined && dto.url !== webhook.url) {
       await this.validateWebhookUrl(dto.url);
-      webhook.url = dto.url;
+      patch.url = dto.url;
     }
-    if (dto.events !== undefined) webhook.events = dto.events;
+    if (dto.events !== undefined) patch.events = dto.events;
     // Normalize empty string to null (parity with create) — an empty secret means "no HMAC",
     // not a stored blank that silently disables signing while looking configured.
-    if (dto.secret !== undefined) webhook.secret = dto.secret || null;
-    if (dto.headers !== undefined) webhook.headers = dto.headers;
-    if (dto.filters !== undefined) webhook.filters = dto.filters;
-    if (dto.active !== undefined) webhook.active = dto.active;
-    if (dto.retryCount !== undefined) webhook.retryCount = dto.retryCount;
+    if (dto.secret !== undefined) patch.secret = dto.secret || null;
+    if (dto.headers !== undefined) patch.headers = dto.headers;
+    if (dto.filters !== undefined) patch.filters = dto.filters;
+    if (dto.active !== undefined) patch.active = dto.active;
+    if (dto.retryCount !== undefined) patch.retryCount = dto.retryCount;
+    if (Object.keys(patch).length === 0) return webhook;
 
-    return this.webhookRepository.save(webhook);
+    // A conditional UPDATE of the carried fields, not save() of the entity read above: save() would
+    // re-insert a row a concurrent DELETE removed during the URL check, and write back stale values
+    // of every column this request did not touch.
+    const result = await this.webhookRepository.update({ id, sessionId }, patch);
+    this.delivery.invalidateOptInSubscriptions(sessionId);
+    if (!result.affected) throw new NotFoundException(`Webhook with id '${id}' not found`);
+    return this.findOne(sessionId, id);
   }
 
   async delete(sessionId: string, id: string): Promise<void> {
     const webhook = await this.findOne(sessionId, id);
-    await this.webhookRepository.remove(webhook);
+    await this.webhookRepository.remove(webhook, { transaction: false });
+    this.delivery.invalidateOptInSubscriptions(sessionId);
+    this.delivery.forgetWebhook(id);
   }
 
   async test(sessionId: string, webhookId: string): Promise<{ success: boolean; statusCode?: number; error?: string }> {
     const webhook = await this.findOne(sessionId, webhookId);
 
+    // Every test is a new event: a key derived from the webhook alone repeats on every call, so a
+    // receiver that dedups on it acknowledges the second test without running its handler.
+    const deliveryId = generateDeliveryId();
     const testPayload: WebhookPayload = {
       event: 'test',
       timestamp: new Date().toISOString(),
       sessionId,
-      idempotencyKey: generateIdempotencyKey('test', { webhookId: webhook.id }),
-      deliveryId: generateDeliveryId(),
+      idempotencyKey: `test_${deliveryId}_${webhook.id}`,
+      deliveryId,
       data: {
         message: 'This is a test webhook from OpenWA',
         webhookId: webhook.id,
@@ -258,20 +391,8 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
     };
 
     const body = JSON.stringify(testPayload);
-    const headers: Record<string, string> = {
-      // Custom headers FIRST so the system headers below always win.
-      ...this.delivery.sanitizeCustomHeaders(webhook.headers),
-      'Content-Type': 'application/json',
-      'User-Agent': 'OpenWA-Webhook/1.0.0',
-      'X-OpenWA-Event': 'test',
-      'X-OpenWA-Idempotency-Key': testPayload.idempotencyKey,
-      'X-OpenWA-Delivery-Id': testPayload.deliveryId,
-      'X-OpenWA-Retry-Count': '0',
-    };
-
-    if (webhook.secret) {
-      headers['X-OpenWA-Signature'] = this.delivery.generateSignature(body, webhook.secret);
-    }
+    // The same header builder as a real delivery, so the probe tests what the receiver will get.
+    const headers = buildDeliveryHeaders(webhook, 'test', testPayload.idempotencyKey, deliveryId, body);
 
     try {
       return await withSafeFetch(
@@ -294,8 +415,69 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** Delivery facade: same entry point event producers have always called; the engine lives on WebhookDeliveryService. */
-  async dispatch(sessionId: string, event: string, data: Record<string, unknown>): Promise<void> {
-    await this.delivery.dispatch(sessionId, event, data);
+  /**
+   * Delivery facade: same entry point event producers have always called; the engine lives on
+   * WebhookDeliveryService. Not async on purpose: a frame suspended on the engine would keep the
+   * unshed event alive until every delivery settles.
+   */
+  dispatch(sessionId: string, event: string, data: Record<string, unknown>): Promise<void> {
+    return this.delivery.dispatch(sessionId, event, data);
+  }
+
+  /** Pre-transaction read-only phase: resolve matching webhooks and build outbox rows. */
+  prepareDeliveries(
+    sessionId: string,
+    event: string,
+    data: Record<string, unknown>,
+    options?: { throwOnLookupError?: boolean },
+  ): Promise<PreparedWebhookDelivery[]> {
+    return this.delivery.prepareDeliveries(sessionId, event, data, null, options);
+  }
+
+  /** Persist prepared outbox rows, optionally bound to the caller's database transaction. */
+  openPreparedDeliveries(
+    prepared: readonly PreparedWebhookDelivery[],
+    manager?: EntityManager,
+  ): Promise<PreparedWebhookDelivery[] | null> {
+    return this.delivery.openPrepared(prepared, manager);
+  }
+
+  /** Reconcile committed outbox rows after a mid-flight edit or REST revoke before dispatch. */
+  reconcilePreparedDeliveries(
+    committed: readonly PreparedWebhookDelivery[],
+    sessionId: string,
+    event: string,
+    finalData: Record<string, unknown>,
+    owned?: readonly PreparedWebhookDelivery[],
+  ): Promise<PreparedWebhookDelivery[]> {
+    return this.delivery.reconcilePrepared(committed, sessionId, event, finalData, owned);
+  }
+
+  /** Post-commit async dispatch phase: run webhook:before hooks and deliver/enqueue prepared rows. */
+  dispatchPreparedDeliveries(prepared: readonly PreparedWebhookDelivery[]): Promise<void> {
+    return this.delivery.dispatchPrepared(prepared);
+  }
+
+  /** Close prepared outbox rows that were suppressed before dispatch (for example, mid-flight revoke). */
+  cancelPreparedDeliveries(prepared: readonly PreparedWebhookDelivery[]): Promise<void> {
+    return this.delivery.cancelPrepared(prepared);
+  }
+
+  /** Close any still-pending message outbox rows when an engine revoke arrives. */
+  closePendingDeliveriesForMessage(
+    sessionId: string,
+    waMessageId: string,
+    shouldApply?: (payload: Record<string, unknown>) => boolean | Promise<boolean>,
+  ): Promise<void> {
+    return this.delivery.closePendingForMessage(sessionId, waMessageId, shouldApply);
+  }
+
+  /** Redact payloads on any still-pending message outbox rows when a REST delete clears a message. */
+  redactPendingDeliveriesForMessage(
+    sessionId: string,
+    waMessageId: string,
+    shouldApply?: (payload: Record<string, unknown>) => boolean | Promise<boolean>,
+  ): Promise<void> {
+    return this.delivery.redactPendingForMessage(sessionId, waMessageId, shouldApply);
   }
 }

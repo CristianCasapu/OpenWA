@@ -63,6 +63,7 @@ import {
   inboundMediaMaxBytes,
   inboundMediaTimeoutMs,
   isDroppedEphemeral,
+  isInboundDropped,
   isMediaDownloadEnabled,
   runUnderGlobalMediaGate,
   withInboundDownloadTimeout,
@@ -809,6 +810,11 @@ export class BaileysEvents {
     );
   }
 
+  /** ElectroPrep fork: whether DROP_INBOUND_MESSAGES is on and `key` is not the account's own. */
+  private dropsInbound(key: WAMessageKey | null | undefined): boolean {
+    return key?.fromMe !== true && isInboundDropped();
+  }
+
   /** Whether the session drops `msg` under STORE_EPHEMERAL_MESSAGES=false, by the timer its content carries. */
   private dropsAsEphemeral(msg: WAMessage, ephemeralDuration: number | undefined): boolean {
     return isDroppedEphemeral({
@@ -975,7 +981,12 @@ export class BaileysEvents {
       // reaction message they stand for; one that cannot be read stays dropped as non-content. The read of
       // the original is made in the queue of the message it changes, as every other change reads, so changes
       // of one message are applied in the order they arrived in, whatever order the store answers the reads in.
-      if (contentType === 'secretEncryptedMessage' || contentType === 'encReactionMessage') {
+      // ElectroPrep fork: under DROP_INBOUND_MESSAGES a contact's encrypted edit or reaction is not even decrypted; it
+      // falls through to the non-content drop below.
+      if (
+        (contentType === 'secretEncryptedMessage' || contentType === 'encReactionMessage') &&
+        !this.dropsInbound(msg.key)
+      ) {
         const encrypted =
           contentType === 'secretEncryptedMessage'
             ? normalizedRoot?.secretEncryptedMessage
@@ -1020,7 +1031,8 @@ export class BaileysEvents {
       // They only point at another message, so mapped they would reach consumers, in either
       // direction, as a bodyless `unknown` message (see BAILEYS_NON_CONTENT_TYPES).
       if (contentType && BAILEYS_NON_CONTENT_TYPES.has(contentType)) {
-        if (contentType === 'pollUpdateMessage') {
+        // ElectroPrep fork: under DROP_INBOUND_MESSAGES a contact's vote is neither decrypted nor reported (poll.vote).
+        if (contentType === 'pollUpdateMessage' && !this.dropsInbound(msg.key)) {
           const pollId = normalizedRoot?.pollUpdateMessage?.pollCreationMessageKey?.id;
           await this.prepareMessageChange(pollId, opts, () =>
             this.processPollVote(b, msg, remoteJid, chatJid, normalizedRoot, opts.generation),
@@ -1253,6 +1265,9 @@ export class BaileysEvents {
     const reaction = contentType === 'reactionMessage';
     const revoke = !reaction && protocolType === b.proto.Message.ProtocolMessage.Type.REVOKE;
     const edit = !reaction && protocolType === b.proto.Message.ProtocolMessage.Type.MESSAGE_EDIT;
+    // ElectroPrep fork: under DROP_INBOUND_MESSAGES a contact's edit or reaction changes nothing (no stored copy, no
+    // preview, no row's reactions) and is not announced (message.edited / message.reaction). Deletes still apply.
+    if ((reaction || edit) && this.dropsInbound(msg.key)) return;
     const targetId = normalizedRoot?.protocolMessage?.key?.id ?? normalizedRoot?.reactionMessage?.key?.id;
     let parked = false;
     const inbound = {
@@ -2254,6 +2269,8 @@ export class BaileysEvents {
     const callback = this.host.getOnEventResponse();
     const envelope = rsvp.eventResponseMessageKey;
     if (!callback || !eventKey?.id || !eventKey.remoteJid || !envelope?.id) return;
+    // ElectroPrep fork: under DROP_INBOUND_MESSAGES a contact's RSVP is not reported (event.response); the account's own is.
+    if (this.dropsInbound(envelope)) return;
     const generation = this.storeGeneration;
     // Learned before any id below is canonicalized, as an inbound message does, so a guest answering
     // for the first time is not reported by lid once and by phone number afterwards.

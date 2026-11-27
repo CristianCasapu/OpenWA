@@ -16,7 +16,7 @@ import {
   keyParticipant,
 } from './baileys-message-mapper';
 import { BAILEYS_QUERY_BUDGET_MS, withQueryDeadline } from './baileys-query-deadline';
-import { isDroppedEphemeral } from './inbound-media-cap';
+import { isDroppedEphemeral, isInboundDropped } from './inbound-media-cap';
 import { type createLogger } from '../../common/services/logger.service';
 
 /**
@@ -179,9 +179,11 @@ export class BaileysHistory {
     // matched with the message of its own chat.
     const sources = new Map<IncomingMessage, WAMessage>();
     const targets = new Map<string, WAMessage[]>();
+    // ElectroPrep fork: under DROP_INBOUND_MESSAGES the sender's display name is not taken from what they sent.
+    const harvestNames = !isInboundDropped();
     for (const msg of messages) {
       if (msg.key?.id) targets.set(msg.key.id, [...(targets.get(msg.key.id) ?? []), msg]);
-      if (msg.key?.fromMe !== true && msg.pushName) {
+      if (harvestNames && msg.key?.fromMe !== true && msg.pushName) {
         const sender = keyParticipant(msg.key ?? {}) ?? msg.key?.remoteJid;
         if (sender) {
           nameUpdates.push({ id: sender, notify: msg.pushName });

@@ -23,6 +23,9 @@ export interface FeatureFlags {
    * row, no hook/plugin/automation run, no webhook, no websocket frame. For an operator whose
    * policy is to never read or keep what people send to the number; only the account's own sends
    * (and their acks) flow through. Opt-in — default OFF.
+   * Also kept from history sync (message-history-projector.ts) and, on Baileys, from the engine
+   * itself: no stored copy, media download or preview text (isDroppedEphemeral), no edit, reaction,
+   * poll vote or RSVP of a contact, no sender name harvested from history, no message on a chat record.
    */
   dropInboundMessages: boolean;
 }

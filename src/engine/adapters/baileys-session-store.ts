@@ -6,6 +6,7 @@ import { mergeTwinStates, type ChatStateStore, type ChatStateValue } from './bai
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
 import { baileysChatJid, baileysMessageText, droppedMessageTime } from './baileys-message-mapper';
 import type { StoredChatPreview } from './baileys-stored-chat-previews.service';
+import { isInboundDropped } from './inbound-media-cap';
 
 interface LastMessage {
   key: WAMessageKey;
@@ -442,6 +443,7 @@ export class BaileysSessionStore {
   }
 
   upsertChats(records: Partial<Chat>[] = []): void {
+    const dropInbound = isInboundDropped(); // ElectroPrep fork: DROP_INBOUND_MESSAGES, read once per batch
     // A phone's twins come from a walk of every lid mapping, and a history chunk or an app-state sync can carry thousands
     // of chats with a timer or a state alone: their twins read one index of the mappings, built once for the batch (the
     // loop adds none).
@@ -510,7 +512,17 @@ export class BaileysSessionStore {
       const markCovered = Object.hasOwn(applied, 'unreadCount')
         ? (applied.unreadCount ?? 0) > 0 && ((existing.unreadCount ?? 0) < 0 || existing.markCovered === true)
         : existing.markCovered;
-      this.chats.set(key, { ...existing, ...applied, id: key, ...(markCovered === undefined ? {} : { markCovered }) });
+      const merged: StoredChat = {
+        ...existing,
+        ...applied,
+        id: key,
+        ...(markCovered === undefined ? {} : { markCovered }),
+      };
+      // ElectroPrep fork: under DROP_INBOUND_MESSAGES the record keeps no copy of the message a chat update or history
+      // chunk carried (a contact's text, held in memory). Nothing reads it from the record: the preview comes from
+      // recordMessage, and the update's own `messages` was read above.
+      if (dropInbound) delete merged.messages;
+      this.chats.set(key, merged);
       this.persistChatState(r.id, applied, lidIndex);
       this.applyChatTimer(r.id, applied, lidIndex);
     }

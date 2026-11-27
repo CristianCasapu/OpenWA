@@ -115,3 +115,76 @@ describe('persistHistoryMessages revokes', () => {
     expect(cleared).toEqual([]);
   });
 });
+
+describe('persistHistoryMessages under DROP_INBOUND_MESSAGES (ElectroPrep fork)', () => {
+  let ds: DataSource;
+  let repo: Repository<Message>;
+  const logger = { log: jest.fn(), warn: jest.fn(), debug: jest.fn(), error: jest.fn() } as unknown as LoggerService;
+  const chat = '628111@c.us';
+  const flags = (dropInboundMessages: boolean) =>
+    ({ get: () => ({ storeEphemeralMessages: true, dropInboundMessages }) }) as never;
+
+  const message = (id: string, fromMe: boolean, type: IncomingMessage['type'] = 'text'): IncomingMessage => ({
+    id,
+    chatId: chat,
+    from: fromMe ? 'me@c.us' : chat,
+    to: fromMe ? chat : 'me@c.us',
+    body: type === 'revoked' ? '' : `body of ${id}`,
+    type,
+    timestamp: 10,
+    fromMe,
+    isGroup: false,
+    kind: 'individual',
+  });
+  const run = (drop: boolean, messages: IncomingMessage[]) =>
+    persistHistoryMessages(repo, flags(drop), 's1', messages, logger, () => true);
+  const rows = () => repo.find({ order: { waMessageId: 'ASC' } });
+
+  beforeEach(async () => {
+    ds = new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [Session, Message],
+      synchronize: true,
+    });
+    await ds.initialize();
+    repo = ds.getRepository(Message);
+  });
+  afterEach(() => ds.destroy());
+
+  it('stores the account’s own history and nothing a contact sent, not even a tombstone', async () => {
+    await run(true, [message('IN1', false), message('MINE1', true), message('GONE1', false, 'revoked')]);
+
+    expect((await rows()).map(r => [r.waMessageId, r.direction, r.body])).toEqual([
+      ['MINE1', MessageDirection.OUTGOING, 'body of MINE1'],
+    ]);
+  });
+
+  it('still clears a contact’s row kept from before the flag when history says it was deleted', async () => {
+    await repo.insert({
+      sessionId: 's1',
+      waMessageId: 'OLD1',
+      chatId: chat,
+      from: chat,
+      to: 'me@c.us',
+      body: 'kept before the flag',
+      type: 'text',
+      direction: MessageDirection.INCOMING,
+      timestamp: 10,
+    });
+
+    const cleared = await run(true, [message('OLD1', false, 'revoked')]);
+
+    expect(await repo.findOneByOrFail({ waMessageId: 'OLD1' })).toMatchObject({ type: 'revoked', body: '' });
+    expect(cleared.map(m => m.id)).toEqual(['OLD1']);
+  });
+
+  it('stores a contact’s history while the flag is off', async () => {
+    await run(false, [message('IN1', false), message('GONE1', false, 'revoked')]);
+
+    expect((await rows()).map(r => [r.waMessageId, r.type])).toEqual([
+      ['GONE1', 'revoked'],
+      ['IN1', 'text'],
+    ]);
+  });
+});

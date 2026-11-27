@@ -129,6 +129,14 @@ export function isEphemeralStorageEnabled(): boolean {
 }
 
 /**
+ * ElectroPrep fork: whether DROP_INBOUND_MESSAGES is on — nothing anyone else sends to the number is kept, fetched or
+ * announced. Read at call time from the same flag set as {@link isEphemeralStorageEnabled}.
+ */
+export function isInboundDropped(): boolean {
+  return computeFeatureFlags().dropInboundMessages;
+}
+
+/**
  * Whether the session drops a message it received: STORE_EPHEMERAL_MESSAGES=false and a chat with a disappearing-messages
  * timer. What the account sent, here or from its phone, is announced and can be changed, and a status is the status
  * store's, so those are not dropped. The engine keeps no copy of a dropped message and no text of it as a chat preview.
@@ -136,6 +144,10 @@ export function isEphemeralStorageEnabled(): boolean {
 export function isDroppedEphemeral(
   message: Pick<IncomingMessage, 'ephemeralDuration' | 'fromMe' | 'isStatusBroadcast'>,
 ): boolean {
+  // ElectroPrep fork: DROP_INBOUND_MESSAGES drops every message someone else sent, status posts included, so the
+  // engine keeps no copy of it (baileys_stored_messages), fetches no media of it and keeps no preview text of it.
+  // The emit still reaches the session, whose projector drops it before any side effect.
+  if (!message.fromMe && isInboundDropped()) return true;
   return (
     !isEphemeralStorageEnabled() &&
     (message.ephemeralDuration ?? 0) > 0 &&

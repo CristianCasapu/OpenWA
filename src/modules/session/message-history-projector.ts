@@ -25,7 +25,7 @@ export async function persistHistoryMessages(
   resolveLid?: (jid: string) => Promise<string | null>,
 ): Promise<IncomingMessage[]> {
   const cleared: IncomingMessage[] = [];
-  const storeEphemeralMessages = resolveFeatureFlags(configService).storeEphemeralMessages;
+  const { storeEphemeralMessages, dropInboundMessages } = resolveFeatureFlags(configService);
   // Rows are stamped with WhatsApp's own time below, so history older than the retention window
   // would be written only for the next prune to delete it again.
   const retentionCutoffMs = resolveMessageRetentionCutoff()?.getTime();
@@ -39,6 +39,11 @@ export async function persistHistoryMessages(
     // history backfill can't bypass STORE_EPHEMERAL_MESSAGES=false. No-op when the flag is at its
     // default (true); only a message with a positive timer is dropped, never a regular one.
     if (!storeEphemeralMessages && (m.ephemeralDuration ?? 0) > 0) {
+      continue;
+    }
+    // ElectroPrep fork: DROP_INBOUND_MESSAGES — a history backfill must not store what people sent either (the live
+    // path drops it in the projector). Only an inbound delete goes on, to clear a row kept from before the flag.
+    if (dropInboundMessages && !m.fromMe && m.type !== 'revoked') {
       continue;
     }
     if (byId.get(m.id)?.type !== 'revoked' || m.type === 'revoked') byId.set(m.id, m);
@@ -63,6 +68,9 @@ export async function persistHistoryMessages(
     const seen = new Set(existing.map(r => r.waMessageId));
     const rows = chunkIds
       .filter(x => !seen.has(x) || byId.get(x)?.type === 'revoked')
+      // ElectroPrep fork: DROP_INBOUND_MESSAGES — an inbound delete still clears a row already held (its insert below is
+      // ignored), but leaves no tombstone of a message the session never held, recording who sent what when.
+      .filter(x => !(dropInboundMessages && !byId.get(x)!.fromMe && !seen.has(x)))
       // Old content is read for revocation checks but never reinserted. Content-free tombstones
       // must still clear a retained row and its preview, then follow ordinary retention pruning.
       .filter(x => {
